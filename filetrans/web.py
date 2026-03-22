@@ -1,0 +1,466 @@
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+
+from .client import ClientConfig, client_get, client_put, remote_hash, remote_list
+from .config import append_operation_log, load_host_entries, save_host_entry
+from .transfer import human_size
+
+
+def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
+    try:
+        from flask import Flask, jsonify, redirect, render_template_string, request, url_for
+    except ImportError as exc:
+        raise RuntimeError("flask is not installed; install it to use `ft web`") from exc
+
+    app = Flask(__name__)
+    operations: dict[str, dict] = {}
+    operations_lock = threading.Lock()
+
+    def update_operation(op_id: str, payload: dict) -> None:
+        with operations_lock:
+            current = operations.setdefault(op_id, {})
+            current.update(payload)
+            current["updated_at"] = time.time()
+
+    def start_operation(form) -> str:
+        op_id = uuid.uuid4().hex
+        config = ClientConfig(
+            host=form["host"].strip(),
+            port=int(form["port"]),
+            token=form["token"].strip(),
+            use_tls=not bool(form.get("not_safe")),
+        )
+        mode = form["mode"]
+        source = form.get("source", "").strip()
+        target = form.get("target", "").strip()
+        offset = int(form.get("offset") or 0)
+        length = form.get("length")
+        length = int(length) if length else None
+        workers = int(form.get("workers") or 4)
+        block_size = int(form.get("block_size") or 4 * 1024 * 1024)
+        update_operation(
+            op_id,
+            {
+                "id": op_id,
+                "mode": mode,
+                "host": config.host,
+                "port": config.port,
+                "started_at": time.time(),
+                "status": "running",
+                "blocks": [],
+                "done_bytes": 0,
+                "file_size": 0,
+                "avg_speed": 0,
+                "worker_done": [],
+                "worker_avg_speeds": [],
+                "worker_block_indexes": [],
+                "worker_block_totals": [],
+                "worker_lengths": [],
+                "message": "",
+            },
+        )
+
+        def runner() -> None:
+            try:
+                if mode == "get":
+                    result = client_get(
+                        config,
+                        source,
+                        target or None,
+                        workers=workers,
+                        block_size=block_size,
+                        reporter=False,
+                        snapshot_hook=lambda snap: update_operation(op_id, snap),
+                    )
+                elif mode == "put":
+                    result = client_put(
+                        config,
+                        source,
+                        target or None,
+                        workers=workers,
+                        block_size=block_size,
+                        reporter=False,
+                        snapshot_hook=lambda snap: update_operation(op_id, snap),
+                    )
+                elif mode == "list":
+                    result = {"entries": remote_list(config, target or source or ".")}
+                elif mode == "hash":
+                    result = remote_hash(config, source or target, offset=offset, length=length)
+                else:
+                    raise RuntimeError(f"unsupported mode: {mode}")
+                update_operation(op_id, {"status": "done", "finished_at": time.time(), "result": result, "message": "completed"})
+                append_operation_log(
+                    {
+                        "id": op_id,
+                        "mode": mode,
+                        "host": config.host,
+                        "port": config.port,
+                        "source": source,
+                        "target": target,
+                        "success": True,
+                        "started_at": operations[op_id]["started_at"],
+                        "finished_at": time.time(),
+                    }
+                )
+            except BaseException as exc:
+                update_operation(op_id, {"status": "error", "finished_at": time.time(), "message": str(exc)})
+                append_operation_log(
+                    {
+                        "id": op_id,
+                        "mode": mode,
+                        "host": config.host,
+                        "port": config.port,
+                        "source": source,
+                        "target": target,
+                        "success": False,
+                        "error": str(exc),
+                        "started_at": operations[op_id]["started_at"],
+                        "finished_at": time.time(),
+                    }
+                )
+
+        threading.Thread(target=runner, daemon=True).start()
+        return op_id
+
+    @app.route("/")
+    def index():
+        with operations_lock:
+            ops = list(reversed(list(operations.values())))
+        return render_template_string(
+            TEMPLATE,
+            hosts=load_host_entries(),
+            operations=ops[:20],
+            human_size=human_size,
+            time=time,
+        )
+
+    @app.post("/hosts")
+    def add_host():
+        save_host_entry(
+            request.form["host"],
+            int(request.form["port"]),
+            request.form["token"],
+            request.form.get("note", ""),
+        )
+        return redirect(url_for("index"))
+
+    @app.post("/ops")
+    def create_operation():
+        op_id = start_operation(request.form)
+        return redirect(url_for("view_operation", op_id=op_id))
+
+    @app.get("/ops/<op_id>")
+    def view_operation(op_id: str):
+        return render_template_string(OP_TEMPLATE, op_id=op_id)
+
+    @app.get("/api/ops/<op_id>")
+    def operation_json(op_id: str):
+        with operations_lock:
+            payload = operations.get(op_id)
+        if payload is None:
+            return jsonify({"ok": False, "error": "operation not found"}), 404
+        return jsonify({"ok": True, "operation": payload})
+
+    app.run(host=host, port=port, debug=False)
+
+
+TEMPLATE = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>filetrans</title>
+  <style>
+    :root { --bg: #f1eadf; --ink: #1d2430; --card: #fffaf1; --accent: #136f63; --warn: #efb700; --wait: #8d99ae; }
+    body { margin: 0; font-family: Georgia, "Noto Serif SC", serif; background: radial-gradient(circle at top, #fffaf1, var(--bg)); color: var(--ink); }
+    main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+    h1, h2 { margin: 0 0 12px; letter-spacing: 0.04em; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
+    .card { background: var(--card); border: 1px solid rgba(29,36,48,0.15); border-radius: 18px; padding: 18px; box-shadow: 0 12px 28px rgba(29,36,48,0.08); }
+    label { display: block; margin: 10px 0 4px; font-size: 0.92rem; }
+    input, select, button { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid rgba(29,36,48,0.2); background: white; }
+    button { background: var(--accent); color: white; border: none; cursor: pointer; margin-top: 14px; }
+    table { width: 100%; border-collapse: collapse; }
+    td, th { text-align: left; padding: 6px; border-bottom: 1px solid rgba(29,36,48,0.08); }
+    a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>filetrans</h1>
+    <div class="grid">
+      <section class="card">
+        <h2>Saved Hosts</h2>
+        <form method="post" action="/hosts">
+          <label>Host</label><input name="host" value="127.0.0.1" required>
+          <label>Port</label><input name="port" value="14605" required>
+          <label>Token</label><input name="token" required>
+          <label>Note</label><input name="note">
+          <button type="submit">Save Host</button>
+        </form>
+        <table>
+          <tr><th>Host</th><th>Port</th><th>Note</th></tr>
+          {% for host in hosts %}
+          <tr><td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td></tr>
+          {% endfor %}
+        </table>
+      </section>
+      <section class="card">
+        <h2>Operation</h2>
+        <form method="post" action="/ops">
+          <label>Mode</label>
+          <select name="mode">
+            <option value="get">get</option>
+            <option value="put">put</option>
+            <option value="list">list</option>
+            <option value="hash">hash</option>
+          </select>
+          <label>Host</label><input name="host" value="127.0.0.1" required>
+          <label>Port</label><input name="port" value="14605" required>
+          <label>Token</label><input name="token" required>
+          <label id="source-label">Remote Source Path</label><input id="source-input" name="source" placeholder="/srv/files/movie.mkv">
+          <label id="target-label">Local Target Path</label><input id="target-input" name="target" placeholder="./movie.mkv">
+          <label>Offset</label><input name="offset" value="0">
+          <label>Length</label><input name="length">
+          <label>Workers</label><input name="workers" value="4">
+          <label>Block Size</label><input name="block_size" value="4194304">
+          <label><input type="checkbox" name="not_safe" value="1" style="width:auto"> not-safe</label>
+          <p id="mode-help" style="margin: 10px 0 0; font-size: 0.9rem; color: rgba(29,36,48,0.72);">For `get`, source is read from the remote server and target is written locally.</p>
+          <button type="submit">Start</button>
+        </form>
+      </section>
+    </div>
+    <section class="card" style="margin-top: 18px;">
+      <h2>Recent Operations</h2>
+      <table>
+        <tr><th>Mode</th><th>Host</th><th>Status</th><th>View</th></tr>
+        {% for op in operations %}
+        <tr>
+          <td>{{ op.mode }}</td>
+          <td>{{ op.host }}:{{ op.port }}</td>
+          <td>{{ op.status }}</td>
+          <td><a href="/ops/{{ op.id }}">{{ op.id[:8] }}</a></td>
+        </tr>
+        {% endfor %}
+      </table>
+    </section>
+  </main>
+  <script>
+    const modeSelect = document.querySelector('select[name="mode"]');
+    const sourceLabel = document.getElementById('source-label');
+    const targetLabel = document.getElementById('target-label');
+    const sourceInput = document.getElementById('source-input');
+    const targetInput = document.getElementById('target-input');
+    const modeHelp = document.getElementById('mode-help');
+
+    function updateModeHelp() {
+      const mode = modeSelect.value;
+      if (mode === 'get') {
+        sourceLabel.textContent = 'Remote Source Path';
+        targetLabel.textContent = 'Local Target Path';
+        sourceInput.placeholder = '/srv/files/movie.mkv';
+        targetInput.placeholder = './movie.mkv';
+        modeHelp.textContent = 'For get, source is read from the remote server and target is written locally.';
+      } else if (mode === 'put') {
+        sourceLabel.textContent = 'Local Source Path';
+        targetLabel.textContent = 'Remote Target Path';
+        sourceInput.placeholder = './movie.mkv';
+        targetInput.placeholder = '/srv/uploads/movie.mkv';
+        modeHelp.textContent = 'For put, source is read locally and target is written on the remote server.';
+      } else if (mode === 'list') {
+        sourceLabel.textContent = 'Optional Path';
+        targetLabel.textContent = 'Remote Directory Path';
+        sourceInput.placeholder = '';
+        targetInput.placeholder = '/srv/files';
+        modeHelp.textContent = 'For list, the remote directory path is taken from target, or source if target is empty.';
+      } else {
+        sourceLabel.textContent = 'Remote Source Path';
+        targetLabel.textContent = 'Fallback Path';
+        sourceInput.placeholder = '/srv/files/movie.mkv';
+        targetInput.placeholder = '';
+        modeHelp.textContent = 'For hash, source is read from the remote server. Target is only used if source is empty.';
+      }
+    }
+
+    modeSelect.addEventListener('change', updateModeHelp);
+    updateModeHelp();
+  </script>
+</body>
+</html>
+"""
+
+OP_TEMPLATE = """
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Operation {{ op_id }}</title>
+  <style>
+    :root { --done: #2a9d8f; --active: #efb700; --pending: #ffffff; --wait: #8d99ae; --ink: #1d2430; --line: rgba(29,36,48,0.15); }
+    body { margin: 0; padding: 24px; background: #f1eadf; color: var(--ink); font-family: Georgia, "Noto Serif SC", serif; }
+    .card { max-width: 1100px; margin: 0 auto; background: #fffaf1; border-radius: 18px; padding: 18px; border: 1px solid var(--line); box-shadow: 0 12px 28px rgba(29,36,48,0.08); }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-top: 18px; }
+    .stat { background: rgba(29,36,48,0.04); border: 1px solid var(--line); border-radius: 14px; padding: 12px; }
+    .stat strong { display: block; font-size: 0.82rem; letter-spacing: 0.04em; text-transform: uppercase; color: rgba(29,36,48,0.7); margin-bottom: 6px; }
+    .workers { width: 100%; margin-top: 18px; }
+    #blocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(12px, 12px)); gap: 4px; margin-top: 18px; }
+    .block { width: 12px; height: 12px; border: 1px solid var(--line); background: var(--pending); }
+    .done { background: var(--done); }
+    .active { background: var(--active); }
+    .wait { background: var(--wait); }
+    .details-toggle { width: auto; margin-top: 18px; padding: 10px 14px; border-radius: 999px; border: 1px solid var(--line); background: white; color: var(--ink); cursor: pointer; font-family: inherit; }
+    .hidden { display: none; }
+    pre { white-space: pre-wrap; background: rgba(29,36,48,0.04); padding: 12px; border-radius: 12px; }
+  </style>
+</head>
+<body>
+  <section class="card">
+    <h1>Operation {{ op_id }}</h1>
+    <div id="summary">loading...</div>
+    <div id="stats" class="stats"></div>
+    <table class="workers">
+      <thead>
+        <tr><th>Worker</th><th>Downloaded</th><th>Avg speed</th><th>Current speed</th><th>Block ID</th><th>Block progress</th><th>Block ETA</th><th>State</th></tr>
+      </thead>
+      <tbody id="workers"></tbody>
+    </table>
+    <div id="blocks"></div>
+    <button id="toggle-details" class="details-toggle" type="button">Show details</button>
+    <pre id="result" class="hidden"></pre>
+  </section>
+  <script>
+    let previousOp = null;
+    let detailsVisible = false;
+
+    function formatBytes(value) {
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+      let current = Number(value || 0);
+      let unit = units[0];
+      for (const candidate of units) {
+        unit = candidate;
+        if (current < 1024 || candidate === units[units.length - 1]) break;
+        current /= 1024;
+      }
+      return `${current.toFixed(1)}${unit}`;
+    }
+
+    function formatRate(value) {
+      return `${formatBytes(value)}/s`;
+    }
+
+    function formatEta(seconds) {
+      if (!Number.isFinite(seconds) || seconds < 0) return 'n/a';
+      const total = Math.ceil(seconds);
+      const hours = Math.floor(total / 3600);
+      const minutes = Math.floor((total % 3600) / 60);
+      const secs = total % 60;
+      if (hours > 0) return `${hours}h ${minutes}m ${secs}s`;
+      if (minutes > 0) return `${minutes}m ${secs}s`;
+      return `${secs}s`;
+    }
+
+    function formatPercent(done, total) {
+      if (!total) return '0.00';
+      return ((done || 0) * 100 / total).toFixed(2);
+    }
+
+    function workerState(op, index) {
+      const total = (op.worker_block_totals || [])[index] || 0;
+      if (total > 0) return 'active';
+      return op.status === 'done' ? 'done' : 'idle';
+    }
+
+    function formatBlockProgress(op, index) {
+      const current = (op.worker_lengths || [])[index] || 0;
+      const total = (op.worker_block_totals || [])[index] || 0;
+      if (!total) return '-';
+      return `${formatBytes(current)} / ${formatBytes(total)}`;
+    }
+
+    function blockEta(op, index, speed) {
+      const current = (op.worker_lengths || [])[index] || 0;
+      const total = (op.worker_block_totals || [])[index] || 0;
+      if (!total || speed <= 0) return 'n/a';
+      return formatEta((total - current) / speed);
+    }
+
+    function renderStats(op, overallSpeed) {
+      const remaining = Math.max((op.file_size || 0) - (op.done_bytes || 0), 0);
+      const avgSpeed = Number(op.avg_speed || 0);
+      const overallEta = overallSpeed > 0 ? formatEta(remaining / overallSpeed) : 'n/a';
+      const avgEta = avgSpeed > 0 ? formatEta(remaining / avgSpeed) : 'n/a';
+      const stats = [
+        ['Progress', `${formatPercent(op.done_bytes, op.file_size)}%`],
+        ['Downloaded', `${formatBytes(op.done_bytes || 0)} / ${formatBytes(op.file_size || 0)}`],
+        ['Current speed', formatRate(overallSpeed)],
+        ['Current ETA', overallEta],
+        ['Average speed', formatRate(avgSpeed)],
+        ['Average ETA', avgEta],
+      ];
+      document.getElementById('stats').innerHTML = stats
+        .map(([label, value]) => `<div class="stat"><strong>${label}</strong><span>${value}</span></div>`)
+        .join('');
+    }
+
+    function renderWorkers(op, workerSpeeds) {
+      const workerDone = op.worker_done || [];
+      const workerAvgSpeeds = op.worker_avg_speeds || [];
+      const workerBlocks = op.worker_block_indexes || [];
+      const rows = workerDone.map((done, index) => {
+        const currentSpeed = workerSpeeds[index] || 0;
+        const avgSpeed = workerAvgSpeeds[index] || 0;
+        const block = workerBlocks[index];
+        const blockText = block === null || block === undefined ? '-' : block;
+        return `<tr><td>${index}</td><td>${formatBytes(done)}</td><td>${formatRate(avgSpeed)}</td><td>${formatRate(currentSpeed)}</td><td>${blockText}</td><td>${formatBlockProgress(op, index)}</td><td>${blockEta(op, index, currentSpeed)}</td><td>${workerState(op, index)}</td></tr>`;
+      });
+      document.getElementById('workers').innerHTML = rows.join('') || '<tr><td colspan="8">No worker data</td></tr>';
+    }
+
+    document.getElementById('toggle-details').addEventListener('click', () => {
+      detailsVisible = !detailsVisible;
+      document.getElementById('result').classList.toggle('hidden', !detailsVisible);
+      document.getElementById('toggle-details').textContent = detailsVisible ? 'Hide details' : 'Show details';
+    });
+
+    async function refresh() {
+      const response = await fetch('/api/ops/{{ op_id }}');
+      const payload = await response.json();
+      if (!payload.ok) {
+        document.getElementById('summary').textContent = payload.error;
+        return;
+      }
+      const op = payload.operation;
+      const dt = previousOp && op.updated_at && previousOp.updated_at ? Math.max(op.updated_at - previousOp.updated_at, 0) : 0;
+      const overallSpeed = dt > 0 ? Math.max((op.done_bytes || 0) - (previousOp.done_bytes || 0), 0) / dt : 0;
+      const workerSpeeds = (op.worker_done || []).map((done, index) => {
+        if (dt <= 0 || !previousOp || !previousOp.worker_done) return 0;
+        return Math.max(done - (previousOp.worker_done[index] || 0), 0) / dt;
+      });
+      const pct = formatPercent(op.done_bytes, op.file_size);
+      document.getElementById('summary').textContent = `${op.mode} ${op.status} ${pct}% ${op.done_bytes || 0}/${op.file_size || 0} bytes ${op.message || ''}`;
+      renderStats(op, overallSpeed);
+      renderWorkers(op, workerSpeeds);
+      const blocks = document.getElementById('blocks');
+      blocks.innerHTML = '';
+      (op.blocks || []).forEach((value) => {
+        const div = document.createElement('div');
+        div.className = 'block';
+        if (value === 3) div.classList.add('done');
+        else if (value === 2) div.classList.add('active');
+        else if (value === 1) div.classList.add('wait');
+        blocks.appendChild(div);
+      });
+      document.getElementById('result').textContent = JSON.stringify(op.result || op, null, 2);
+      previousOp = op;
+      if (op.status === 'running') {
+        setTimeout(refresh, 1000);
+      }
+    }
+    refresh();
+  </script>
+</body>
+</html>
+"""

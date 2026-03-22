@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import os
+import socket
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from .protocol import recv_into_fd, recv_message, send_file_range, send_message
+from .tls import create_client_context
+from .transfer import ProgressReporter, TransferState
+
+
+class ClientError(RuntimeError):
+    """Raised when a remote operation fails."""
+
+
+@dataclass
+class ClientConfig:
+    host: str
+    port: int
+    token: str
+    use_tls: bool
+
+
+def _connect(config: ClientConfig) -> socket.socket:
+    raw = socket.create_connection((config.host, config.port))
+    if config.use_tls:
+        raw = create_client_context().wrap_socket(raw, server_hostname=config.host)
+    send_message(raw, {"action": "auth", "token": config.token})
+    response = recv_message(raw)
+    if not response.get("ok"):
+        raw.close()
+        raise ClientError(response.get("error", "authentication failed"))
+    return raw
+
+
+def _expect_ok(sock: socket.socket) -> dict:
+    response = recv_message(sock)
+    if not response.get("ok"):
+        raise ClientError(response.get("error", "remote error"))
+    return response
+
+
+def remote_stat(config: ClientConfig, remote_path: str) -> dict:
+    with _connect(config) as sock:
+        send_message(sock, {"action": "stat", "path": remote_path})
+        return _expect_ok(sock)
+
+
+def remote_list(config: ClientConfig, remote_path: str) -> list[dict]:
+    with _connect(config) as sock:
+        send_message(sock, {"action": "list", "path": remote_path})
+        return _expect_ok(sock)["entries"]
+
+
+def remote_hash(config: ClientConfig, remote_path: str, offset: int = 0, length: int | None = None) -> dict:
+    with _connect(config) as sock:
+        send_message(sock, {"action": "hash", "path": remote_path, "offset": offset, "length": length})
+        return _expect_ok(sock)
+
+
+class RemoteHasher:
+    def __init__(self, config: ClientConfig, remote_path: str):
+        self.config = config
+        self.remote_path = remote_path
+        self.sock: socket.socket | None = None
+
+    def __enter__(self) -> "RemoteHasher":
+        self.sock = _connect(self.config)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def digest(self, offset: int, length: int) -> str:
+        if self.sock is None:
+            raise RuntimeError("hasher not connected")
+        send_message(self.sock, {"action": "hash", "path": self.remote_path, "offset": offset, "length": length})
+        return _expect_ok(self.sock)["sha256"]
+
+
+def _start_snapshot_publisher(snapshot_func, snapshot_hook):
+    if snapshot_hook is None:
+        return None, None
+    stop_event = threading.Event()
+
+    def publish_loop() -> None:
+        while not stop_event.wait(1):
+            snapshot_hook(snapshot_func())
+
+    thread = threading.Thread(target=publish_loop, name="ft-web-snapshot", daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
+def client_get(
+    config: ClientConfig,
+    remote_path: str,
+    local_target: str | Path | None = None,
+    *,
+    workers: int,
+    block_size: int,
+    reporter: bool = True,
+    snapshot_hook=None,
+) -> dict:
+    info = remote_stat(config, remote_path)
+    if info.get("is_dir"):
+        raise ClientError(f"remote path is a directory: {remote_path}")
+    target = Path(local_target) if local_target else Path(remote_path).name
+    target = Path(target)
+    with RemoteHasher(config, remote_path) as hasher:
+        state = TransferState.prepare(target, info["size"], workers, block_size, remote_hash=hasher.digest)
+    if state.is_complete():
+        state.close(remove_meta=True)
+        return {"status": "skipped", "target": str(target), "size": info["size"]}
+
+    error_box: list[BaseException] = []
+    stop_event = threading.Event()
+    progress = ProgressReporter(state.snapshot) if reporter else None
+    if progress:
+        progress.start()
+    if snapshot_hook is not None:
+        snapshot_hook(state.snapshot())
+    publisher_stop, publisher_thread = _start_snapshot_publisher(state.snapshot, snapshot_hook)
+
+    def worker_loop(worker_id: int) -> None:
+        try:
+            with _connect(config) as sock:
+                while not stop_event.is_set():
+                    task = state.assign(worker_id)
+                    if task is None:
+                        return
+                    send_message(
+                        sock,
+                        {
+                            "action": "read",
+                            "path": remote_path,
+                            "offset": task.offset + task.resume_from,
+                            "length": task.remaining,
+                        },
+                    )
+                    header = _expect_ok(sock)
+                    recv_into_fd(
+                        sock,
+                        state.file_fd,
+                        task.offset + task.resume_from,
+                        header["length"],
+                        on_chunk=lambda chunk: state.advance(worker_id, chunk),
+                    )
+                    state.complete(worker_id)
+                    if snapshot_hook is not None:
+                        snapshot_hook(state.snapshot())
+        except BaseException as exc:
+            stop_event.set()
+            error_box.append(exc)
+
+    threads = [threading.Thread(target=worker_loop, args=(worker_id,), daemon=True) for worker_id in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if publisher_stop is not None and publisher_thread is not None:
+        publisher_stop.set()
+        publisher_thread.join(timeout=2)
+    if progress:
+        progress.stop()
+    if error_box:
+        state.close(remove_meta=False)
+        raise ClientError(str(error_box[0])) from error_box[0]
+    state.close(remove_meta=True)
+    result = {"status": "ok", "target": str(target), "size": info["size"]}
+    if snapshot_hook is not None:
+        snapshot_hook({**state.snapshot(), **result, "finished": True})
+    return result
+
+
+def client_put(
+    config: ClientConfig,
+    local_source: str | Path,
+    remote_target: str | None,
+    *,
+    workers: int,
+    block_size: int,
+    reporter: bool = True,
+    snapshot_hook=None,
+) -> dict:
+    source = Path(local_source).expanduser()
+    if not source.is_file():
+        raise ClientError(f"local file not found: {source}")
+    target = remote_target or source.name
+    file_size = source.stat().st_size
+    with _connect(config) as sock:
+        send_message(
+            sock,
+            {
+                "action": "upload_prepare",
+                "target": target,
+                "file_size": file_size,
+                "block_size": block_size,
+                "workers": workers,
+            },
+        )
+        response = _expect_ok(sock)
+        if response.get("need_hashes"):
+            hashes = []
+            fd = os.open(source, os.O_RDONLY)
+            try:
+                from .protocol import sha256_fd
+
+                for item in response["need_hashes"]:
+                    hashes.append({"offset": item["offset"], "length": item["length"], "sha256": sha256_fd(fd, item["offset"], item["length"])})
+            finally:
+                os.close(fd)
+            send_message(sock, {"action": "upload_hashes", "session": response["session"], "hashes": hashes})
+            response = _expect_ok(sock)
+        session = response["session"]
+        progress_state = dict(response)
+        progress_state["file_size"] = file_size
+
+    error_box: list[BaseException] = []
+    stop_event = threading.Event()
+    progress_lock = threading.Lock()
+
+    def snapshot() -> dict:
+        with progress_lock:
+            return dict(progress_state)
+
+    progress = ProgressReporter(snapshot) if reporter else None
+    if progress:
+        progress.start()
+    if snapshot_hook is not None:
+        snapshot_hook(snapshot())
+    publisher_stop, publisher_thread = _start_snapshot_publisher(snapshot, snapshot_hook)
+
+    def worker_loop(worker_id: int) -> None:
+        fd = os.open(source, os.O_RDONLY)
+        try:
+            with _connect(config) as sock:
+                send_message(sock, {"action": "upload_worker", "session": session, "worker_id": worker_id})
+                while not stop_event.is_set():
+                    command = recv_message(sock)
+                    if not command.get("ok"):
+                        raise ClientError(command.get("error", "upload worker failed"))
+                    if command["cmd"] == "done":
+                        return
+                    offset = command["offset"]
+                    total_length = command["length"]
+                    resume = command["resume"]
+                    send_message(sock, {"action": "chunk", "length": total_length - resume})
+                    send_file_range(sock, fd, offset + resume, total_length - resume)
+                    ack = _expect_ok(sock)
+                    with progress_lock:
+                        progress_state.update(ack)
+                        progress_state["file_size"] = file_size
+                    if snapshot_hook is not None:
+                        snapshot_hook(snapshot())
+        except BaseException as exc:
+            stop_event.set()
+            error_box.append(exc)
+        finally:
+            os.close(fd)
+
+    threads = [threading.Thread(target=worker_loop, args=(worker_id,), daemon=True) for worker_id in range(workers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if publisher_stop is not None and publisher_thread is not None:
+        publisher_stop.set()
+        publisher_thread.join(timeout=2)
+    if progress:
+        progress.stop()
+    if error_box:
+        raise ClientError(str(error_box[0])) from error_box[0]
+    result = {"status": "ok", "target": target, "size": file_size}
+    if snapshot_hook is not None:
+        snapshot_hook({**snapshot(), **result, "finished": True})
+    return result

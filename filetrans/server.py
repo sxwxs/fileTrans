@@ -1,0 +1,307 @@
+from __future__ import annotations
+
+import os
+import socket
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from .meta import meta_path_for
+from .protocol import ProtocolError, recv_into_fd, recv_message, send_file_range, send_message, sha256_fd
+from .tls import create_server_context
+from .transfer import TransferState
+
+
+class UploadSession:
+    def __init__(self, session_id: str, state: TransferState):
+        self.session_id = session_id
+        self.state = state
+
+    def summary(self) -> dict:
+        snap = self.state.snapshot()
+        return {
+            "session": self.session_id,
+            **snap,
+        }
+
+
+@dataclass
+class PendingUpload:
+    session_id: str
+    target: Path
+    file_size: int
+    workers: int
+    block_size: int
+    existing_size: int
+
+
+class Server:
+    def __init__(self, host: str, port: int, token: str, use_tls: bool):
+        self.host = host
+        self.port = port
+        self.token = token
+        self.use_tls = use_tls
+        self.sessions: dict[str, UploadSession] = {}
+        self.pending_uploads: dict[str, PendingUpload] = {}
+        self.sessions_lock = threading.Lock()
+
+    def serve_forever(self) -> None:
+        context = create_server_context() if self.use_tls else None
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((self.host, self.port))
+            listener.listen()
+            print(f"filetrans server listening on {self.host}:{self.port} tls={'on' if self.use_tls else 'off'}")
+            while True:
+                conn, _addr = listener.accept()
+                thread = threading.Thread(target=self._handle, args=(conn, context), daemon=True)
+                thread.start()
+
+    def _handle(self, conn: socket.socket, context) -> None:
+        with conn:
+            try:
+                sock = context.wrap_socket(conn, server_side=True) if context is not None else conn
+                with sock:
+                    auth = recv_message(sock)
+                    if auth.get("action") != "auth" or auth.get("token") != self.token:
+                        send_message(sock, {"ok": False, "error": "auth failed"})
+                        return
+                    send_message(sock, {"ok": True})
+                    while True:
+                        try:
+                            request = recv_message(sock)
+                        except EOFError:
+                            return
+                        action = request.get("action")
+                        if action == "stat":
+                            self._stat(sock, request)
+                        elif action == "list":
+                            self._list(sock, request)
+                        elif action == "hash":
+                            self._hash(sock, request)
+                        elif action == "read":
+                            self._read(sock, request)
+                        elif action == "upload_prepare":
+                            self._upload_prepare(sock, request)
+                        elif action == "upload_hashes":
+                            self._upload_hashes(sock, request)
+                        elif action == "upload_worker":
+                            self._upload_worker(sock, request)
+                            return
+                        else:
+                            send_message(sock, {"ok": False, "error": f"unknown action: {action}"})
+            except (OSError, ProtocolError):
+                return
+
+    def _stat(self, sock: socket.socket, request: dict) -> None:
+        path = Path(request["path"]).expanduser()
+        if not path.exists():
+            send_message(sock, {"ok": False, "error": f"path not found: {path}"})
+            return
+        send_message(
+            sock,
+            {
+                "ok": True,
+                "path": str(path),
+                "size": path.stat().st_size,
+                "mtime": path.stat().st_mtime,
+                "is_dir": path.is_dir(),
+            },
+        )
+
+    def _list(self, sock: socket.socket, request: dict) -> None:
+        path = Path(request.get("path") or ".").expanduser()
+        if not path.exists() or not path.is_dir():
+            send_message(sock, {"ok": False, "error": f"directory not found: {path}"})
+            return
+        entries = []
+        for entry in sorted(path.iterdir(), key=lambda item: item.name):
+            stat = entry.stat()
+            entries.append(
+                {
+                    "name": entry.name,
+                    "path": str(entry),
+                    "size": stat.st_size,
+                    "mtime": stat.st_mtime,
+                    "type": "dir" if entry.is_dir() else "file",
+                }
+            )
+        send_message(sock, {"ok": True, "entries": entries})
+
+    def _hash(self, sock: socket.socket, request: dict) -> None:
+        path = Path(request["path"]).expanduser()
+        if not path.is_file():
+            send_message(sock, {"ok": False, "error": f"file not found: {path}"})
+            return
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            offset = int(request.get("offset") or 0)
+            length = request.get("length")
+            if length is None:
+                length = path.stat().st_size - offset
+            send_message(sock, {"ok": True, "sha256": sha256_fd(fd, offset, int(length)), "length": int(length)})
+        finally:
+            os.close(fd)
+
+    def _read(self, sock: socket.socket, request: dict) -> None:
+        path = Path(request["path"]).expanduser()
+        if not path.is_file():
+            send_message(sock, {"ok": False, "error": f"file not found: {path}"})
+            return
+        offset = int(request["offset"])
+        length = int(request["length"])
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            send_message(sock, {"ok": True, "length": length})
+            send_file_range(sock, fd, offset, length)
+        finally:
+            os.close(fd)
+
+    def _session_target(self, target: str) -> Path:
+        return Path(target).expanduser()
+
+    def _collect_hash_ranges(self, file_size: int, block_size: int, existing_size: int) -> list[dict[str, int]]:
+        ranges = []
+        full_blocks, partial = divmod(existing_size, block_size)
+        for block_index in range(full_blocks):
+            offset = block_index * block_size
+            length = min(block_size, file_size - offset)
+            ranges.append({"offset": offset, "length": length})
+        if partial:
+            offset = full_blocks * block_size
+            ranges.append({"offset": offset, "length": partial})
+        return ranges
+
+    def _prepare_state(
+        self,
+        target: Path,
+        file_size: int,
+        workers: int,
+        block_size: int,
+        existing_size: int | None = None,
+        hashes: dict[tuple[int, int], str] | None = None,
+    ) -> TransferState:
+        if hashes is None:
+            return TransferState.prepare(target, file_size, workers, block_size, existing_size=existing_size)
+        return TransferState.prepare(
+            target,
+            file_size,
+            workers,
+            block_size,
+            existing_size=existing_size,
+            remote_hash=lambda offset, length: hashes[(offset, length)],
+        )
+
+    def _upload_prepare(self, sock: socket.socket, request: dict) -> None:
+        target = self._session_target(request["target"])
+        file_size = int(request["file_size"])
+        workers = int(request["workers"])
+        block_size = int(request["block_size"])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing_size = target.stat().st_size if target.exists() else 0
+        if existing_size > file_size:
+            send_message(sock, {"ok": False, "error": f"existing file is larger than source: {target}"})
+            return
+        session_id = uuid.uuid4().hex
+        if meta_path_for(target).exists() or existing_size == 0:
+            state = self._prepare_state(target, file_size, workers, block_size, existing_size=existing_size)
+            self._store_session(session_id, state)
+            send_message(sock, {"ok": True, "session": session_id, **self.sessions[session_id].summary()})
+            return
+        need_hashes = self._collect_hash_ranges(file_size, block_size, existing_size)
+        with self.sessions_lock:
+            self.pending_uploads[session_id] = PendingUpload(
+                session_id=session_id,
+                target=target,
+                file_size=file_size,
+                workers=workers,
+                block_size=block_size,
+                existing_size=existing_size,
+            )
+        send_message(sock, {"ok": True, "session": session_id, "need_hashes": need_hashes})
+
+    def _upload_hashes(self, sock: socket.socket, request: dict) -> None:
+        session_id = request["session"]
+        pending = self._get_pending_upload(session_id)
+        hashes = {(item["offset"], item["length"]): item["sha256"] for item in request["hashes"]}
+        state = self._prepare_state(
+            pending.target,
+            pending.file_size,
+            pending.workers,
+            pending.block_size,
+            existing_size=pending.existing_size,
+            hashes=hashes,
+        )
+        self._store_session(session_id, state)
+        self._drop_pending_upload(session_id)
+        send_message(sock, {"ok": True, "session": session_id, **self.sessions[session_id].summary()})
+
+    def _upload_worker(self, sock: socket.socket, request: dict) -> None:
+        session = self._get_session(request["session"])
+        worker_id = int(request["worker_id"])
+        if worker_id < 0 or worker_id >= session.state.meta.worker_count:
+            raise ProtocolError(f"invalid worker id: {worker_id}")
+        while True:
+            task = session.state.assign(worker_id)
+            if task is None:
+                send_message(sock, {"ok": True, "cmd": "done"})
+                break
+            send_message(
+                sock,
+                {
+                    "ok": True,
+                    "cmd": "send",
+                    "offset": task.offset,
+                    "length": task.total_length,
+                    "resume": task.resume_from,
+                },
+            )
+            request = recv_message(sock)
+            if request.get("action") != "chunk":
+                raise ProtocolError("expected chunk payload")
+            recv_into_fd(
+                sock,
+                session.state.file_fd,
+                task.offset + task.resume_from,
+                int(request["length"]),
+                on_chunk=lambda chunk: session.state.advance(worker_id, chunk),
+            )
+            session.state.complete(worker_id)
+            send_message(sock, {"ok": True, **session.summary()})
+        if session.state.is_complete():
+            session.state.close(remove_meta=True)
+            self._drop_session(session.session_id)
+
+    def _store_session(self, session_id: str, state: TransferState) -> None:
+        with self.sessions_lock:
+            old = self.sessions.get(session_id)
+            if old is not None and old.state is not state:
+                old.state.close(remove_meta=False)
+            self.sessions[session_id] = UploadSession(session_id, state)
+
+    def _get_session(self, session_id: str) -> UploadSession:
+        with self.sessions_lock:
+            session = self.sessions.get(session_id)
+        if session is None:
+            raise ProtocolError(f"unknown upload session: {session_id}")
+        return session
+
+    def _get_pending_upload(self, session_id: str) -> PendingUpload:
+        with self.sessions_lock:
+            pending = self.pending_uploads.get(session_id)
+        if pending is None:
+            raise ProtocolError(f"unknown pending upload session: {session_id}")
+        return pending
+
+    def _drop_session(self, session_id: str) -> None:
+        with self.sessions_lock:
+            self.sessions.pop(session_id, None)
+
+    def _drop_pending_upload(self, session_id: str) -> None:
+        with self.sessions_lock:
+            self.pending_uploads.pop(session_id, None)
+
+
+def serve(host: str, port: int, token: str, use_tls: bool) -> None:
+    Server(host, port, token, use_tls).serve_forever()

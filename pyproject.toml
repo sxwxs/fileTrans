@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filetrans"
+version = "0.1.0"
+description = "CLI and optional web UI for resumable file transfers over the network."
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [
+  { name = "Codex" }
+]
+license = { text = "MIT" }
+keywords = ["file-transfer", "cli", "resume", "network"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Environment :: Console",
+  "Topic :: Internet",
+]
+
+[project.scripts]
+ft = "filetrans.cli:main"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+
