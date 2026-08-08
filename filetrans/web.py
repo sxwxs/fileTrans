@@ -13,7 +13,8 @@ OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_OPERATIONS = 200
 
 
-def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
+def create_app():
+    """Build the Flask application; raises RuntimeError when flask is missing."""
     try:
         from flask import Flask, jsonify, redirect, render_template_string, request, url_for
     except ImportError as exc:
@@ -198,7 +199,11 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
             return jsonify({"ok": False, "error": "operation not found"}), 404
         return jsonify({"ok": True, "operation": payload})
 
-    app.run(host=host, port=port, debug=False)
+    return app
+
+
+def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
+    create_app().run(host=host, port=port, debug=False)
 
 
 TEMPLATE = """

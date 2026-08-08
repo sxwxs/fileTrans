@@ -25,6 +25,45 @@ class MetaInfoTests(unittest.TestCase):
             self.assertEqual(loaded.statuses[0], STATUS_DONE)
             self.assertEqual(loaded.statuses[4], STATUS_IN_PROGRESS)
 
+    def test_block_count_covers_a_trailing_partial_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = MetaInfo.create(Path(tmp) / "m.ft.meta", worker_count=1, block_size=1024, file_size=2049)
+            self.assertEqual(meta.block_count, 3)
+            self.assertEqual(len(meta.statuses), 3)
+
+    def test_empty_file_has_no_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = MetaInfo.create(Path(tmp) / "m.ft.meta", worker_count=1, block_size=1024, file_size=0)
+            self.assertEqual(meta.block_count, 0)
+
+    def test_invalid_parameters_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            with self.assertRaises(ValueError):
+                MetaInfo.create(path, worker_count=0, block_size=1024, file_size=10)
+            with self.assertRaises(ValueError):
+                MetaInfo.create(path, worker_count=1, block_size=0, file_size=10)
+
+    def test_truncated_file_raises_value_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            MetaInfo.create(path, worker_count=2, block_size=1024, file_size=10_000).write()
+            full = path.read_bytes()
+            for cut in (4, len(full) // 2, len(full) - 1):
+                path.write_bytes(full[:cut])
+                with self.assertRaises(ValueError):
+                    MetaInfo.load(path)
+
+    def test_bad_magic_raises_value_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            MetaInfo.create(path, worker_count=1, block_size=1024, file_size=2048).write()
+            data = bytearray(path.read_bytes())
+            data[0:8] = b"NOTFTMET"
+            path.write_bytes(bytes(data))
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
 
 if __name__ == "__main__":
     unittest.main()

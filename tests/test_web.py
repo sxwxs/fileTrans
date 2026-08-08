@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from filetrans import config
+
+try:
+    import flask  # noqa: F401
+
+    HAS_FLASK = True
+except ImportError:  # pragma: no cover - depends on the environment
+    HAS_FLASK = False
+
+
+@unittest.skipUnless(HAS_FLASK, "flask is not installed")
+class WebUiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from filetrans.web import create_app
+
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.HOSTS_FILE, config.OPLOG_FILE)
+        config.CONFIG_DIR = base
+        config.HOSTS_FILE = base / "hosts.tsv"
+        config.OPLOG_FILE = base / "operation.jl"
+        self.client = create_app().test_client()
+
+    def tearDown(self) -> None:
+        config.CONFIG_DIR, config.HOSTS_FILE, config.OPLOG_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_index_renders_without_saved_hosts(self) -> None:
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("filetrans", response.get_data(as_text=True))
+
+    def test_saved_host_is_rendered_with_click_to_fill_data(self) -> None:
+        self.client.post("/hosts", data={"host": "10.0.0.2", "port": "14605", "token": "sekrit", "note": "lab"})
+        body = self.client.get("/").get_data(as_text=True)
+        self.assertIn('class="host-row"', body)
+        self.assertIn('data-host="10.0.0.2"', body)
+        self.assertIn('data-port="14605"', body)
+        self.assertIn('data-token="sekrit"', body)
+        # The operation form must expose the ids the click handler writes into.
+        for element_id in ("op-host", "op-port", "op-token"):
+            self.assertIn(f'id="{element_id}"', body)
+        self.assertIn("hostRows.forEach", body)
+
+    def test_host_form_rejects_a_non_numeric_port(self) -> None:
+        response = self.client.post("/hosts", data={"host": "h", "port": "abc", "token": "t"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_operation_form_rejects_invalid_parameters(self) -> None:
+        base = {"host": "h", "port": "1", "token": "t", "mode": "get", "source": "x"}
+        self.assertEqual(self.client.post("/ops", data={**base, "port": "nope"}).status_code, 400)
+        self.assertEqual(self.client.post("/ops", data={**base, "workers": "0"}).status_code, 400)
+        self.assertEqual(self.client.post("/ops", data={**base, "block_size": "0"}).status_code, 400)
+        self.assertEqual(self.client.post("/ops", data={"mode": "get"}).status_code, 400)
+
+    def test_operation_id_is_validated(self) -> None:
+        self.assertEqual(self.client.get("/ops/<script>alert(1)</script>").status_code, 404)
+        self.assertEqual(self.client.get("/ops/" + "z" * 32).status_code, 404)
+        self.assertEqual(self.client.get("/api/ops/not-a-hex-id").status_code, 404)
+        self.assertEqual(self.client.get("/api/ops/" + "a" * 32).status_code, 404)
+
+    def test_valid_operation_id_renders_and_reports_progress(self) -> None:
+        # An unreachable host makes the background worker fail quickly.
+        response = self.client.post(
+            "/ops",
+            data={"host": "127.0.0.1", "port": "1", "token": "t", "mode": "list", "target": ".", "not_safe": "1"},
+        )
+        self.assertEqual(response.status_code, 302)
+        op_id = response.headers["Location"].rsplit("/", 1)[-1]
+        self.assertEqual(len(op_id), 32)
+        self.assertEqual(self.client.get(f"/ops/{op_id}").status_code, 200)
+        payload = self.client.get(f"/api/ops/{op_id}").get_json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["operation"]["mode"], "list")
+
+    def test_saved_hosts_are_not_readable_by_other_users(self) -> None:
+        import stat
+
+        self.client.post("/hosts", data={"host": "h", "port": "1", "token": "t", "note": ""})
+        self.assertEqual(stat.S_IMODE(config.HOSTS_FILE.stat().st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()
