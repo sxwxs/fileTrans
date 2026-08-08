@@ -102,6 +102,11 @@ class Server:
         self.root = Path(root).expanduser().resolve() if root is not None else None
         self.sessions: dict[str, UploadSession] = {}
         self.pending_uploads: dict[str, PendingUpload] = {}
+        # A finished session is remembered for a while after it is closed: its workers
+        # connect independently, so a small upload can be complete before the last of
+        # them has even attached, and those late arrivals must be told "done" rather than
+        # "unknown upload session".
+        self.completed_sessions: dict[str, float] = {}
         self.sessions_lock = threading.Lock()
 
     def resolve(self, raw_path: str | None, *, default: str = ".") -> Path:
@@ -130,6 +135,9 @@ class Server:
             for key, pending in list(self.pending_uploads.items()):
                 if pending.created_at < cutoff:
                     self.pending_uploads.pop(key, None)
+            for key, finished_at in list(self.completed_sessions.items()):
+                if finished_at < cutoff:
+                    self.completed_sessions.pop(key, None)
         for session in dropped:
             session.state.close(remove_meta=False)
         return stale
@@ -406,7 +414,14 @@ class Server:
         with self.sessions_lock:
             session = self.sessions.get(session_id)
         if session is None:
-            # Completed sessions are removed by the last worker to leave.
+            with self.sessions_lock:
+                finished = session_id in self.completed_sessions
+            # A session that finished is removed by the last worker to leave and recorded
+            # in completed_sessions; anything else is unknown and must not be reported as
+            # a success.
+            if not finished:
+                send_message(sock, {"ok": False, "error": f"unknown upload session: {session_id}"})
+                return
             send_message(sock, {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
             return
         with session.state.lock:
@@ -417,14 +432,29 @@ class Server:
         )
 
     def _upload_worker(self, sock: socket.socket, request: dict) -> None:
-        with self._attach_worker(request["session"]) as session:
+        session_id = request["session"]
+        try:
+            attach = self._attach_worker(session_id)
+            session = attach.__enter__()
+        except ServerError:
+            with self.sessions_lock:
+                finished = session_id in self.completed_sessions
+            if not finished:
+                raise
+            # The upload finished while this worker was still connecting.
+            send_message(sock, {"ok": True, "cmd": "done"})
+            return
+        try:
             worker_id = int(request["worker_id"])
             if worker_id < 0 or worker_id >= session.state.meta.worker_count:
                 raise ServerError(f"invalid worker id: {worker_id}")
             self._run_upload_worker(sock, session, worker_id)
+        finally:
+            attach.__exit__(None, None, None)
         if session.state.is_complete():
             with self.sessions_lock:
                 owned = self.sessions.pop(session.session_id, None)
+                self.completed_sessions[session.session_id] = time.time()
             if owned is not None:
                 owned.state.close(remove_meta=True)
 

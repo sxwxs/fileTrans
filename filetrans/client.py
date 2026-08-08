@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .config import known_host_fingerprint, pin_known_host
 from .protocol import (
+    MAX_BLOCK_COUNT,
     MAX_WORKERS,
     recv_into_fd,
     recv_message,
@@ -164,7 +165,7 @@ def _start_snapshot_publisher(snapshot_func, snapshot_hook):
     return stop_event, thread
 
 
-def _check_transfer_parameters(workers: int, block_size: int) -> None:
+def _check_transfer_parameters(workers: int, block_size: int, file_size: int | None = None) -> None:
     """Bound the parameters locally, with the same limit the server enforces.
 
     The worker count sizes per-worker lists in the meta file and spawns one thread each,
@@ -175,6 +176,15 @@ def _check_transfer_parameters(workers: int, block_size: int) -> None:
         raise ClientError(f"worker count must be between 1 and {MAX_WORKERS}: {workers}")
     if block_size < 1:
         raise ClientError(f"block size must be positive: {block_size}")
+    if file_size is not None:
+        # The size comes from the peer and the block size from the caller, so the block
+        # count is neither party's alone; MetaInfo.create() allocates a list and a
+        # bytearray entry per block before anything is downloaded.
+        blocks = -(-file_size // block_size) if file_size else 0
+        if blocks > MAX_BLOCK_COUNT:
+            raise ClientError(
+                f"transfer needs {blocks} blocks (maximum {MAX_BLOCK_COUNT}); use a larger block size"
+            )
 
 
 def client_get(
@@ -190,7 +200,7 @@ def client_get(
     info = remote_stat(config, remote_path)
     if info.get("is_dir"):
         raise ClientError(f"remote path is a directory: {remote_path}")
-    _check_transfer_parameters(workers, block_size)
+    _check_transfer_parameters(workers, block_size, file_size=info["size"])
     target = Path(local_target).expanduser() if local_target else Path(Path(remote_path).name)
     if target.is_dir():
         target = target / Path(remote_path).name
@@ -279,9 +289,9 @@ def client_put(
     source = Path(local_source).expanduser()
     if not source.is_file():
         raise ClientError(f"local file not found: {source}")
-    _check_transfer_parameters(workers, block_size)
-    target = remote_target or source.name
     file_size = source.stat().st_size
+    _check_transfer_parameters(workers, block_size, file_size=file_size)
+    target = remote_target or source.name
     with _connect(config) as sock:
         send_message(
             sock,

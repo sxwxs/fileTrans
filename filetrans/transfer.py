@@ -81,7 +81,7 @@ class TransferState:
             raise ValueError(f"block size must be positive: {block_size}")
         meta_path = meta_path_for(target)
         if meta_path.exists():
-            meta = MetaInfo.load(meta_path)
+            meta = MetaInfo.load(meta_path, no_follow=no_follow)
             if meta.file_size != file_size or meta.block_size != block_size or meta.worker_count != worker_count:
                 raise ValueError(f"incompatible existing meta file: {meta_path}")
             return cls(target, meta, no_follow=no_follow)
@@ -91,7 +91,13 @@ class TransferState:
             actual_existing_size = target.stat().st_size if target.exists() else 0
         if actual_existing_size > file_size:
             raise ValueError(f"existing file is larger than source: {target}")
-        meta = MetaInfo.create(meta_path, worker_count=worker_count, block_size=block_size, file_size=file_size)
+        meta = MetaInfo.create(
+            meta_path,
+            worker_count=worker_count,
+            block_size=block_size,
+            file_size=file_size,
+            no_follow=no_follow,
+        )
         state = cls(target, meta, no_follow=no_follow)
         if actual_existing_size and remote_hash is not None:
             state._verify_existing_prefix(actual_existing_size, remote_hash)

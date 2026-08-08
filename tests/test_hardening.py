@@ -4,11 +4,13 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
 import filetrans.server as server_module
 from filetrans.server import MAX_BLOCK_COUNT, MAX_WORKERS, MIN_BLOCK_SIZE, Server, ServerError
+from filetrans.transfer import TransferState
 
 
 class _CollectingSocket:
@@ -146,6 +148,19 @@ class SymlinkSwapTests(unittest.TestCase):
                 )
         self.assertIn("symbolic link", caught.exception.strerror.lower())
         self.assertEqual(self.outside.read_text(encoding="utf-8"), "TOP SECRET\n")
+
+    def test_meta_file_does_not_follow_a_symlink(self) -> None:
+        # No race is needed here: a symlink (even a broken one) planted at the meta path
+        # would have every flush truncate and rewrite the file it points at.
+        outside_meta = Path(self.outside.parent) / "meta-victim.txt"
+        outside_meta.write_text("PRECIOUS\n", encoding="utf-8")
+        os.symlink(outside_meta, self.root / "d.bin.ft.meta")
+        with self.assertRaises(OSError) as caught:
+            TransferState.prepare(
+                self.root / "d.bin", 4 * MIN_BLOCK_SIZE, 1, MIN_BLOCK_SIZE, no_follow=True
+            )
+        self.assertIn("symbolic link", caught.exception.strerror.lower())
+        self.assertEqual(outside_meta.read_text(encoding="utf-8"), "PRECIOUS\n")
 
     def test_preexisting_symlink_out_of_root_is_still_rejected(self) -> None:
         os.symlink(self.outside, self.root / "link.bin")
@@ -386,11 +401,30 @@ class UploadCompletionTests(unittest.TestCase):
             self.server._upload_status(_CollectingSocket(), {"session": session_id})
         self.assertEqual(sent.messages[0]["complete"], True)
 
-    def test_unknown_session_counts_as_finished(self) -> None:
-        # The last worker to leave removes a completed session.
+    def test_a_finished_session_is_reported_as_complete_after_removal(self) -> None:
+        # The last worker to leave removes a completed session and records it.
+        self.server.completed_sessions["done"] = time.time()
+        with _PatchedSend() as sent:
+            self.server._upload_status(_CollectingSocket(), {"session": "done"})
+        self.assertEqual(sent.messages[0], {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
+
+    def test_a_session_that_never_existed_is_an_error(self) -> None:
+        # Reporting an unknown id as complete would turn a lost session into a success.
         with _PatchedSend() as sent:
             self.server._upload_status(_CollectingSocket(), {"session": "gone"})
-        self.assertEqual(sent.messages[0], {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
+        self.assertFalse(sent.messages[0]["ok"])
+
+    def test_a_late_worker_on_a_finished_session_is_told_done(self) -> None:
+        # Workers connect independently, so a small upload can finish before the last of
+        # them attaches; that worker must not fail an otherwise successful upload.
+        self.server.completed_sessions["done"] = time.time()
+        with _PatchedSend() as sent:
+            self.server._upload_worker(_CollectingSocket(), {"session": "done", "worker_id": 3})
+        self.assertEqual(sent.messages[0], {"ok": True, "cmd": "done"})
+
+    def test_a_worker_on_an_unknown_session_still_fails(self) -> None:
+        with self.assertRaises(ServerError):
+            self.server._upload_worker(_CollectingSocket(), {"session": "nope", "worker_id": 0})
 
 
 class ChunkLengthTests(unittest.TestCase):

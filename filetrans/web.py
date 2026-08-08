@@ -25,11 +25,19 @@ def saved_host_id(host: str, port: str | int) -> str:
     return hashlib.sha256(f"{host}:{port}".encode("utf-8")).hexdigest()[:16]
 
 
-def _saved_host_token(host_id: str) -> str | None:
+def _saved_host_entry(host_id: str) -> dict[str, str] | None:
     for entry in load_host_entries():
         if saved_host_id(entry["host"], entry["port"]) == host_id:
-            return entry["token"]
+            return entry
     return None
+
+
+def _check_port(value: int) -> int:
+    # Parsing an integer does not make it a port; an out-of-range value would be reported
+    # as a background failure instead of the promised 400.
+    if not 1 <= value <= 65535:
+        raise ValueError(f"port must be between 1 and 65535: {value}")
+    return value
 
 
 def create_app():
@@ -61,19 +69,26 @@ def create_app():
     def start_operation(form) -> str:
         op_id = uuid.uuid4().hex
         try:
-            port_value = int(form["port"])
+            port_value = _check_port(int(form["port"]))
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError("port must be an integer") from exc
+            raise ValueError(f"invalid port: {exc}") from exc
+        host_value = form["host"].strip()
         token = (form.get("token") or "").strip()
         saved_id = (form.get("saved_host") or "").strip()
-        if not token and saved_id:
-            token = _saved_host_token(saved_id) or ""
-            if not token:
+        if saved_id:
+            # The handle selects the whole entry, not just its token: taking the endpoint
+            # from the form instead would let a forged POST pair a saved token with an
+            # attacker-controlled host and have the client authenticate there.
+            entry = _saved_host_entry(saved_id)
+            if entry is None:
                 raise ValueError("unknown saved host")
+            host_value = entry["host"]
+            port_value = _check_port(int(entry["port"]))
+            token = token or entry["token"]
         if not token:
             raise ValueError("token is required")
         config = ClientConfig(
-            host=form["host"].strip(),
+            host=host_value,
             port=port_value,
             token=token,
             use_tls=not bool(form.get("not_safe")),
@@ -193,9 +208,9 @@ def create_app():
     @app.post("/hosts")
     def add_host():
         try:
-            port_value = int(request.form["port"])
+            port_value = _check_port(int(request.form["port"]))
         except (KeyError, ValueError):
-            return "port must be an integer", 400
+            return "port must be an integer between 1 and 65535", 400
         save_host_entry(
             request.form["host"].strip(),
             port_value,
@@ -256,6 +271,7 @@ TEMPLATE = """
     td, th { text-align: left; padding: 6px; border-bottom: 1px solid rgba(29,36,48,0.08); }
     a { color: var(--accent); text-decoration: none; }
     tr.host-row { cursor: pointer; }
+    tr.host-row:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
     tr.host-row:hover { background: rgba(19,111,99,0.08); }
     tr.host-row.selected { background: rgba(19,111,99,0.16); }
     .hint { font-size: 0.85rem; color: rgba(29,36,48,0.65); margin: 8px 0 0; }
@@ -278,15 +294,18 @@ TEMPLATE = """
           <tr><th>Host</th><th>Port</th><th>Note</th></tr>
           {% for host in hosts %}
           <tr class="host-row"
+              tabindex="0"
+              role="button"
+              aria-label="Use saved host {{ host.host }}:{{ host.port }}"
               data-host="{{ host.host }}"
               data-port="{{ host.port }}"
               data-host-id="{{ host.id }}"
-              title="Click to fill the operation form">
+              title="Click or press Enter to fill the operation form">
             <td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td>
           </tr>
           {% endfor %}
         </table>
-        <p class="hint">Click a row to use its saved token; the token itself is never sent to the browser.</p>
+        <p class="hint">Click a row (or focus it and press Enter) to use its saved host and token; the token itself is never sent to the browser.</p>
       </section>
       <section class="card">
         <h2>Operation</h2>
@@ -380,6 +399,14 @@ TEMPLATE = """
     });
 
     hostRows.forEach((row) => {
+      // Rows are focusable and respond to Enter/Space so the feature is reachable
+      // without a pointing device.
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          row.click();
+        }
+      });
       row.addEventListener('click', () => {
         hostRows.forEach((other) => other.classList.remove('selected'));
         row.classList.add('selected');

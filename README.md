@@ -61,14 +61,16 @@ ft --root /srv/files
 ft -s -a 127.0.0.1 --root /srv/files    # serve on loopback only
 ft -a 10.0.0.2 -m list -t /srv/files
 ft -a 10.0.0.2 -m get -f /srv/files/movie.mkv -t ./movie.mkv
-ft -a 10.0.0.2 -m put -f ./movie.mkv -t /srv/uploads/movie.mkv
+ft -a 10.0.0.2 -m put -f ./movie.mkv -t /srv/files/uploads/movie.mkv   # under --root
 ft -a 10.0.0.2 -m hash -f /srv/files/movie.mkv
 ft -x ./movie.mkv.ft.meta
 ft web
 ```
 
-In the web UI, saved hosts are listed on the left; clicking a row fills host and port into
-the operation form and selects that host's saved token. The token itself is never sent to
+In the web UI, saved hosts are listed on the left; clicking a row (or focusing it and
+pressing Enter) fills host and port into the operation form and selects that host's saved
+entry. Host, port and token are then all taken from the saved entry server-side, so a
+forged request cannot pair a saved token with a different endpoint. The token itself is never sent to
 the browser — the row carries only an opaque handle and the token is looked up server-side
 — because the web UI has no authentication of its own. An optional TLS fingerprint field
 lets you verify the peer explicitly instead of relying on trust on first use.

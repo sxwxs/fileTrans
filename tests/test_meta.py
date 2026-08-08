@@ -116,5 +116,53 @@ class CorruptMetaTests(unittest.TestCase):
                 MetaInfo.load(path)
 
 
+class WorkerOwnershipTests(unittest.TestCase):
+    """An occupied worker slot is trusted on load, so it must be a claim a real transfer
+    could have made: _bootstrap_progress() keeps its partial bytes as already
+    transferred, which is how corrupt metadata turns unverified bytes into a success."""
+
+    def _meta(self, path: Path) -> MetaInfo:
+        meta = MetaInfo.create(path, worker_count=2, block_size=1024, file_size=4096)
+        meta.statuses[1] = STATUS_IN_PROGRESS
+        meta.statuses[2] = STATUS_IN_PROGRESS
+        meta.worker_offsets[0] = 1024
+        meta.worker_lengths[0] = 100
+        return meta
+
+    def test_a_consistent_claim_loads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            self._meta(path).write()
+            self.assertEqual(MetaInfo.load(path).worker_offsets[0], 1024)
+
+    def test_unaligned_offset_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            meta = self._meta(path)
+            meta.worker_offsets[0] = 1500
+            meta.write()
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_a_claim_on_a_block_that_is_not_in_progress_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            meta = self._meta(path)
+            meta.statuses[1] = STATUS_DONE
+            meta.write()
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_two_workers_cannot_claim_the_same_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            meta = self._meta(path)
+            meta.worker_offsets[1] = 1024
+            meta.worker_lengths[1] = 50
+            meta.write()
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+
 if __name__ == "__main__":
     unittest.main()
