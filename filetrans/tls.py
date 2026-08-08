@@ -19,12 +19,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .config import TLS_CERT_FILE, TLS_KEY_FILE, ensure_config_dir, harden_permissions
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    fcntl = None  # type: ignore[assignment]
+from .config import (
+    TLS_CERT_FILE,
+    TLS_KEY_FILE,
+    config_lock,
+    ensure_config_dir,
+    harden_permissions,
+    write_private_bytes,
+)
 
 CERT_DAYS = 3650
 CERT_COMMON_NAME = "filetrans"
@@ -131,12 +133,7 @@ def _generate_with_openssl(cert_path: Path, key_path: Path) -> bool:
 
 
 def _write_private_bytes(path: Path, payload: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb", closefd=True) as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    harden_permissions(path)
+    write_private_bytes(path, payload)
 
 
 def generate_self_signed(cert_path: Path, key_path: Path) -> None:
@@ -153,16 +150,8 @@ def generate_self_signed(cert_path: Path, key_path: Path) -> None:
 @contextlib.contextmanager
 def _generation_lock():
     """Serialize certificate creation between concurrently starting servers."""
-    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+    with config_lock():
         yield
-        return
-    lock_path = TLS_CERT_FILE.parent / "tls.lock"
-    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
 
 
 def _pair_is_usable(cert_path: Path, key_path: Path) -> bool:

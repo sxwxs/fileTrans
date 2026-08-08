@@ -42,12 +42,16 @@ class TransferTask:
 
 
 class TransferState:
-    def __init__(self, target: Path, meta: MetaInfo):
+    def __init__(self, target: Path, meta: MetaInfo, no_follow: bool = False):
         self.target = target
         self.meta = meta
         self.lock = threading.Lock()
         self._closed = False
-        self.file_fd = os.open(target, os.O_RDWR | os.O_CREAT, 0o644)
+        # The server resolves the path before calling us, so the final component is never
+        # legitimately a symlink there; O_NOFOLLOW closes the swap window between the
+        # root check and this open.
+        flags = os.O_RDWR | os.O_CREAT | (getattr(os, "O_NOFOLLOW", 0) if no_follow else 0)
+        self.file_fd = os.open(target, flags, 0o644)
         os.ftruncate(self.file_fd, meta.file_size)
         self.done_bytes = 0
         self.worker_done = [0] * meta.worker_count
@@ -67,6 +71,7 @@ class TransferState:
         block_size: int,
         remote_hash: Callable[[int, int], str] | None = None,
         existing_size: int | None = None,
+        no_follow: bool = False,
     ) -> "TransferState":
         target = target.expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -79,7 +84,7 @@ class TransferState:
             meta = MetaInfo.load(meta_path)
             if meta.file_size != file_size or meta.block_size != block_size or meta.worker_count != worker_count:
                 raise ValueError(f"incompatible existing meta file: {meta_path}")
-            return cls(target, meta)
+            return cls(target, meta, no_follow=no_follow)
 
         actual_existing_size = existing_size
         if actual_existing_size is None:
@@ -87,7 +92,7 @@ class TransferState:
         if actual_existing_size > file_size:
             raise ValueError(f"existing file is larger than source: {target}")
         meta = MetaInfo.create(meta_path, worker_count=worker_count, block_size=block_size, file_size=file_size)
-        state = cls(target, meta)
+        state = cls(target, meta, no_follow=no_follow)
         if actual_existing_size and remote_hash is not None:
             state._verify_existing_prefix(actual_existing_size, remote_hash)
         state.flush()

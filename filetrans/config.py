@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
 import stat
+import tempfile
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 CONFIG_DIR = Path.home() / ".ft"
 TOKEN_FILE = CONFIG_DIR / "token.txt"
@@ -17,6 +24,26 @@ TLS_CERT_FILE = CONFIG_DIR / "tls-cert.pem"
 TLS_KEY_FILE = CONFIG_DIR / "tls-key.pem"
 
 TOKEN_BYTES = 24
+LOCK_FILE = CONFIG_DIR / "config.lock"
+
+
+@contextlib.contextmanager
+def config_lock():
+    """Serialize read-modify-write cycles on the config files across processes.
+
+    Not reentrant: helpers that already run under the lock must call the `_locked`
+    variants instead of the public functions.
+    """
+    ensure_config_dir()
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        yield
+        return
+    fd = os.open(CONFIG_DIR / LOCK_FILE.name, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def ensure_config_dir() -> Path:
@@ -30,16 +57,24 @@ def ensure_config_dir() -> Path:
 
 def _write_private(path: Path, content: str) -> None:
     ensure_config_dir()
-    _write_private_bytes(path, content.encode("utf-8"))
+    write_private_bytes(path, content.encode("utf-8"))
 
 
-def _write_private_bytes(path: Path, payload: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb", closefd=True) as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    harden_permissions(path)
+def write_private_bytes(path: Path, payload: bytes) -> None:
+    """Publish a 0600 file atomically, so readers never observe a partial rewrite."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb", closefd=True) as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def harden_permissions(path: Path) -> bool:
@@ -79,11 +114,22 @@ def load_or_create_token(explicit: str | None = None) -> str:
     token = read_token()
     if token:
         return token
-    return rotate_token()
+    with config_lock():
+        # Another process may have created the token while we waited for the lock;
+        # generating a second one here would leave the running server unreachable.
+        existing = read_token()
+        if existing:
+            return existing
+        return _rotate_token_locked()
 
 
 def rotate_token() -> str:
     """Generate a fresh random token, keeping the previous one as a backup."""
+    with config_lock():
+        return _rotate_token_locked()
+
+
+def _rotate_token_locked() -> str:
     ensure_config_dir()
     previous = read_token()
     if previous:
@@ -103,14 +149,14 @@ def append_operation_log(entry: dict) -> None:
 
 
 def save_host_entry(host: str, port: int, token: str, note: str) -> None:
-    ensure_config_dir()
-    rows = []
-    if HOSTS_FILE.exists():
-        rows = [line.rstrip("\n") for line in HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-    entry = "\t".join([host, str(port), token, note.replace("\t", " ").strip()])
-    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
-    rows.append(entry)
-    _write_private(HOSTS_FILE, "\n".join(rows) + ("\n" if rows else ""))
+    with config_lock():
+        rows = []
+        if HOSTS_FILE.exists():
+            rows = [line.rstrip("\n") for line in HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+        entry = "\t".join([host, str(port), token, note.replace("\t", " ").strip()])
+        rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+        rows.append(entry)
+        _write_private(HOSTS_FILE, "\n".join(rows) + ("\n" if rows else ""))
 
 
 def load_host_entries() -> list[dict[str, str]]:
@@ -149,21 +195,22 @@ def known_host_fingerprint(host: str, port: int) -> str | None:
 
 
 def save_known_host(host: str, port: int, fingerprint: str) -> None:
-    ensure_config_dir()
-    rows = []
-    if KNOWN_HOSTS_FILE.exists():
-        rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
-    rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
-    _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
+    with config_lock():
+        rows = []
+        if KNOWN_HOSTS_FILE.exists():
+            rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+        rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+        rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
+        _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
 
 
 def forget_known_host(host: str, port: int) -> bool:
-    if not KNOWN_HOSTS_FILE.exists():
-        return False
-    rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-    kept = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
-    if len(kept) == len(rows):
-        return False
-    _write_private(KNOWN_HOSTS_FILE, "\n".join(kept) + ("\n" if kept else ""))
-    return True
+    with config_lock():
+        if not KNOWN_HOSTS_FILE.exists():
+            return False
+        rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+        kept = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+        if len(kept) == len(rows):
+            return False
+        _write_private(KNOWN_HOSTS_FILE, "\n".join(kept) + ("\n" if kept else ""))
+        return True

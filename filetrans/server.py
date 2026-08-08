@@ -18,6 +18,12 @@ from .transfer import TransferState
 SESSION_TTL = 3600.0
 SESSION_SWEEP_INTERVAL = 60.0
 
+# Upload parameters come from an authenticated but otherwise untrusted client and drive
+# allocations on this side, so they are bounded rather than merely checked for positivity.
+MAX_WORKERS = 64
+MIN_BLOCK_SIZE = 64 * 1024
+MAX_BLOCK_COUNT = 1_000_000
+
 
 class ServerError(RuntimeError):
     """Raised when a request cannot be served; reported back to the client."""
@@ -231,7 +237,7 @@ class Server:
                 {"ok": False, "error": f"range out of bounds: offset={offset} length={length} size={file_size}"},
             )
             return
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
             send_message(sock, {"ok": True, "sha256": sha256_fd(fd, offset, length), "length": length})
         finally:
@@ -251,7 +257,7 @@ class Server:
                 {"ok": False, "error": f"range out of bounds: offset={offset} length={length} size={file_size}"},
             )
             return
-        fd = os.open(path, os.O_RDONLY)
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
             send_message(sock, {"ok": True, "length": length})
             send_file_range(sock, fd, offset, length)
@@ -283,7 +289,9 @@ class Server:
         hashes: dict[tuple[int, int], str] | None = None,
     ) -> TransferState:
         if hashes is None:
-            return TransferState.prepare(target, file_size, workers, block_size, existing_size=existing_size)
+            return TransferState.prepare(
+                target, file_size, workers, block_size, existing_size=existing_size, no_follow=True
+            )
         return TransferState.prepare(
             target,
             file_size,
@@ -291,6 +299,7 @@ class Server:
             block_size,
             existing_size=existing_size,
             remote_hash=lambda offset, length: hashes[(offset, length)],
+            no_follow=True,
         )
 
     def _upload_prepare(self, sock: socket.socket, request: dict) -> None:
@@ -300,10 +309,15 @@ class Server:
         block_size = int(request["block_size"])
         if file_size < 0:
             raise ServerError(f"invalid file size: {file_size}")
-        if workers < 1:
-            raise ServerError(f"invalid worker count: {workers}")
-        if block_size < 1:
-            raise ServerError(f"invalid block size: {block_size}")
+        if workers < 1 or workers > MAX_WORKERS:
+            raise ServerError(f"worker count must be between 1 and {MAX_WORKERS}: {workers}")
+        if block_size < MIN_BLOCK_SIZE:
+            raise ServerError(f"block size must be at least {MIN_BLOCK_SIZE} bytes: {block_size}")
+        block_count = -(-file_size // block_size) if file_size else 0
+        if block_count > MAX_BLOCK_COUNT:
+            raise ServerError(
+                f"too many blocks ({block_count} > {MAX_BLOCK_COUNT}); use a larger block size"
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         existing_size = target.stat().st_size if target.exists() else 0
         if existing_size > file_size:

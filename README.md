@@ -12,7 +12,8 @@ Key behaviors:
 - No required third-party dependencies, Python 3.10+.
 - Optional TLS by default, disabled with `-n`. The server certificate is generated locally on
   first use (never shipped with the package) and clients pin its fingerprint.
-- Block-based parallel transfer with resumable `.ft.meta` files.
+- Block-based parallel transfer with resumable `.ft.meta` files. The server bounds the
+  client-supplied worker count, block size and block count.
 - Token-based authentication. The server generates a random token on first run and stores it
   in `~/.ft/token.txt` (mode `0600`); later starts reuse it and print it at startup.
 - `--root DIR` confines all server file access to `DIR`. Without it the server exposes the
@@ -71,3 +72,10 @@ against passive eavesdropping and against man-in-the-middle attacks after the fi
 connection. Verify the fingerprint out of band with `ft --show-fingerprint` when pinning for
 the first time over an untrusted network. Always run the server with `--root` so a leaked token
 cannot be used to read or write arbitrary files.
+
+`--root` validates the resolved path against the root and opens files with `O_NOFOLLOW`, so a
+symlink cannot be substituted for the file itself between the check and the open. Validation
+and use are still not fully atomic for *directory* components: a local user with write access
+inside the served tree could in principle swap a parent directory for a symlink during that
+window. Closing that requires descriptor-relative traversal throughout, so for now do not give
+untrusted local users write access to the served tree.
