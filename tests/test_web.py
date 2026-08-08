@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -42,11 +43,67 @@ class WebUiTests(unittest.TestCase):
         self.assertIn('class="host-row"', body)
         self.assertIn('data-host="10.0.0.2"', body)
         self.assertIn('data-port="14605"', body)
-        self.assertIn('data-token="sekrit"', body)
+        # The web UI is unauthenticated and can be bound beyond loopback, so a saved
+        # token must never reach the browser; only an opaque handle for it does.
+        self.assertNotIn("sekrit", body)
+        self.assertIn("data-host-id=", body)
         # The operation form must expose the ids the click handler writes into.
-        for element_id in ("op-host", "op-port", "op-token"):
+        for element_id in ("op-host", "op-port", "op-token", "op-saved-host"):
             self.assertIn(f'id="{element_id}"', body)
         self.assertIn("hostRows.forEach", body)
+
+    def test_saved_host_token_is_resolved_server_side(self) -> None:
+        from filetrans.web import saved_host_id
+
+        self.client.post("/hosts", data={"host": "10.0.0.2", "port": "14605", "token": "sekrit", "note": "lab"})
+        seen: list[str] = []
+
+        def fake_list(cfg, path):
+            seen.append(cfg.token)
+            return {"entries": []}
+
+        import filetrans.web as web_module
+
+        original = web_module.remote_list
+        web_module.remote_list = fake_list
+        try:
+            response = self.client.post(
+                "/ops",
+                data={
+                    "host": "10.0.0.2",
+                    "port": "14605",
+                    "token": "",
+                    "saved_host": saved_host_id("10.0.0.2", "14605"),
+                    "mode": "list",
+                    "target": "/srv",
+                },
+            )
+            self.assertEqual(response.status_code, 302)
+            for _ in range(100):
+                if seen:
+                    break
+                time.sleep(0.02)
+        finally:
+            web_module.remote_list = original
+        self.assertEqual(seen, ["sekrit"])
+
+    def test_operation_without_a_token_is_rejected(self) -> None:
+        response = self.client.post(
+            "/ops", data={"host": "h", "port": "1", "token": "", "mode": "list", "target": "/x"}
+        )
+        self.assertEqual(response.status_code, 400)
+        response = self.client.post(
+            "/ops",
+            data={"host": "h", "port": "1", "token": "", "saved_host": "deadbeefdeadbeef", "mode": "list"},
+        )
+        self.assertEqual(response.status_code, 400)
+
+    def test_worker_count_is_bounded(self) -> None:
+        from filetrans.protocol import MAX_WORKERS
+
+        base = {"host": "h", "port": "1", "token": "t", "mode": "get", "source": "x"}
+        response = self.client.post("/ops", data={**base, "workers": str(MAX_WORKERS + 1)})
+        self.assertEqual(response.status_code, 400)
 
     def test_host_form_rejects_a_non_numeric_port(self) -> None:
         response = self.client.post("/hosts", data={"host": "h", "port": "abc", "token": "t"})

@@ -12,11 +12,11 @@ Key behaviors:
 - No required third-party dependencies, Python 3.10+.
 - Optional TLS by default, disabled with `-n`. The server certificate is generated locally on
   first use (never shipped with the package) and clients pin its fingerprint.
-- Block-based parallel transfer with resumable `.ft.meta` files. The server bounds the
-  client-supplied worker count, block size and block count; the block ceiling is derived from
-  the protocol message limit, so an accepted transfer can never produce a hash exchange the
-  peer rejects as too large. `.ft.meta` files are validated on load, and states that only exist
-  while a transfer runs are reset to pending on resume.
+- Block-based parallel transfer with resumable `.ft.meta` files. Worker count, block size and
+  block count are bounded on both ends from a single set of limits in `filetrans/protocol.py`;
+  the block ceiling is derived from the protocol message limit, so an accepted transfer can
+  never produce a hash exchange the peer rejects as too large. `.ft.meta` files are validated
+  on load, and states that only exist while a transfer runs are reset to pending on resume.
 - Token-based authentication. The server generates a random token on first run and stores it
   in `~/.ft/token.txt` (mode `0600`); later starts reuse it and print it at startup.
 - `--root DIR` confines all server file access to `DIR`. Without it the server exposes the
@@ -67,9 +67,14 @@ ft -x ./movie.mkv.ft.meta
 ft web
 ```
 
-In the web UI, saved hosts are listed on the left; clicking a row fills host, port and
-token into the operation form. An optional TLS fingerprint field lets you verify the peer
-explicitly instead of relying on trust on first use.
+In the web UI, saved hosts are listed on the left; clicking a row fills host and port into
+the operation form and selects that host's saved token. The token itself is never sent to
+the browser — the row carries only an opaque handle and the token is looked up server-side
+— because the web UI has no authentication of its own. An optional TLS fingerprint field
+lets you verify the peer explicitly instead of relying on trust on first use.
+
+`ft web` binds to `127.0.0.1` by default. Anyone who can reach the address it is bound to
+can start transfers with the saved tokens, so do not expose it on an untrusted network.
 
 ## Security note
 

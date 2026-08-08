@@ -11,7 +11,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import known_host_fingerprint, pin_known_host
-from .protocol import recv_into_fd, recv_message, send_file_range, send_message, sha256_fd
+from .protocol import (
+    MAX_WORKERS,
+    recv_into_fd,
+    recv_message,
+    send_file_range,
+    send_message,
+    sha256_fd,
+)
 from .tls import create_client_context, fingerprint_from_der, format_fingerprint, normalize_fingerprint
 from .transfer import ProgressReporter, TransferState
 
@@ -157,6 +164,19 @@ def _start_snapshot_publisher(snapshot_func, snapshot_hook):
     return stop_event, thread
 
 
+def _check_transfer_parameters(workers: int, block_size: int) -> None:
+    """Bound the parameters locally, with the same limit the server enforces.
+
+    The worker count sizes per-worker lists in the meta file and spawns one thread each,
+    so an unbounded value exhausts this process before any request is sent — the server
+    limit cannot protect a caller from its own arguments.
+    """
+    if workers < 1 or workers > MAX_WORKERS:
+        raise ClientError(f"worker count must be between 1 and {MAX_WORKERS}: {workers}")
+    if block_size < 1:
+        raise ClientError(f"block size must be positive: {block_size}")
+
+
 def client_get(
     config: ClientConfig,
     remote_path: str,
@@ -170,10 +190,7 @@ def client_get(
     info = remote_stat(config, remote_path)
     if info.get("is_dir"):
         raise ClientError(f"remote path is a directory: {remote_path}")
-    if workers < 1:
-        raise ClientError(f"worker count must be positive: {workers}")
-    if block_size < 1:
-        raise ClientError(f"block size must be positive: {block_size}")
+    _check_transfer_parameters(workers, block_size)
     target = Path(local_target).expanduser() if local_target else Path(Path(remote_path).name)
     if target.is_dir():
         target = target / Path(remote_path).name
@@ -262,10 +279,7 @@ def client_put(
     source = Path(local_source).expanduser()
     if not source.is_file():
         raise ClientError(f"local file not found: {source}")
-    if workers < 1:
-        raise ClientError(f"worker count must be positive: {workers}")
-    if block_size < 1:
-        raise ClientError(f"block size must be positive: {block_size}")
+    _check_transfer_parameters(workers, block_size)
     target = remote_target or source.name
     file_size = source.stat().st_size
     with _connect(config) as sock:

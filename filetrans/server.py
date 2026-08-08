@@ -12,7 +12,10 @@ from pathlib import Path
 
 from .meta import STATUS_DONE, meta_path_for
 from .protocol import (
+    MAX_BLOCK_COUNT,
     MAX_MESSAGE_SIZE,
+    MAX_WORKERS,
+    MIN_BLOCK_SIZE,
     ProtocolError,
     recv_into_fd,
     recv_message,
@@ -28,15 +31,8 @@ SESSION_SWEEP_INTERVAL = 60.0
 
 # Upload parameters come from an authenticated but otherwise untrusted client and drive
 # allocations on this side, so they are bounded rather than merely checked for positivity.
-MAX_WORKERS = 64
-MIN_BLOCK_SIZE = 64 * 1024
-# Worst-case JSON for one entry of the hash exchange, which is the largest per-block
-# payload the protocol carries:
-#   {"offset": <20>, "length": <20>, "sha256": "<64 hex>"},
-# plus separators and quoting. The block ceiling is derived from it so that a transfer
-# the server accepts can never produce a response the client rejects as too large.
-HASH_ENTRY_MAX_BYTES = 160
-MAX_BLOCK_COUNT = MAX_MESSAGE_SIZE // HASH_ENTRY_MAX_BYTES
+# The values themselves are defined next to the protocol; see filetrans/protocol.py.
+__all__ = ["MAX_WORKERS", "MIN_BLOCK_SIZE", "MAX_BLOCK_COUNT", "Server", "ServerError"]
 
 
 class ServerError(RuntimeError):
@@ -452,6 +448,15 @@ class Server:
             request = recv_message(sock)
             if request.get("action") != "chunk":
                 raise ProtocolError("expected chunk payload")
+            announced = int(request["length"])
+            # The peer is authenticated but not trusted: a short chunk would have the
+            # block marked done with unwritten bytes, and a long one would write past the
+            # block (and past the file) at an offset we chose, not one it sent.
+            if announced != task.remaining:
+                raise ProtocolError(
+                    f"chunk length {announced} does not match the assigned block remainder "
+                    f"{task.remaining}"
+                )
 
             def on_chunk(chunk: int) -> None:
                 session.state.advance(worker_id, chunk)
@@ -461,7 +466,7 @@ class Server:
                 sock,
                 session.state.file_fd,
                 task.offset + task.resume_from,
-                int(request["length"]),
+                announced,
                 on_chunk=on_chunk,
             )
             session.state.complete(worker_id)

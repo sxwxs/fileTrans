@@ -10,6 +10,20 @@ LENGTH_STRUCT = struct.Struct(">Q")
 CHUNK_SIZE = 1024 * 1024
 MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 
+# Transfer parameters bound allocations on both ends (per-worker lists and one thread per
+# worker on the client, session state on the server), so they live with the protocol
+# rather than in one peer: a client that stays inside them can never be rejected by a
+# server that enforces them.
+MAX_WORKERS = 64
+MIN_BLOCK_SIZE = 64 * 1024
+# Worst-case JSON for one entry of the hash exchange, which is the largest per-block
+# payload the protocol carries:
+#   {"offset": <20>, "length": <20>, "sha256": "<64 hex>"},
+# plus separators and quoting. The block ceiling is derived from it so that a transfer
+# the server accepts can never produce a response the client rejects as too large.
+HASH_ENTRY_MAX_BYTES = 160
+MAX_BLOCK_COUNT = MAX_MESSAGE_SIZE // HASH_ENTRY_MAX_BYTES
+
 
 class ProtocolError(RuntimeError):
     """Raised when the peer sends invalid protocol data."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 import time
@@ -7,10 +8,28 @@ import uuid
 
 from .client import ClientConfig, client_get, client_put, remote_hash, remote_list
 from .config import append_operation_log, load_host_entries, save_host_entry
+from .protocol import MAX_WORKERS
 from .transfer import human_size
 
 OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 MAX_OPERATIONS = 200
+
+
+def saved_host_id(host: str, port: str | int) -> str:
+    """Opaque, stable handle for a saved host.
+
+    The web UI has no authentication and can be bound beyond loopback, so the saved
+    tokens must never leave the process. The click-to-fill feature sends this id back
+    instead and the token is looked up server-side.
+    """
+    return hashlib.sha256(f"{host}:{port}".encode("utf-8")).hexdigest()[:16]
+
+
+def _saved_host_token(host_id: str) -> str | None:
+    for entry in load_host_entries():
+        if saved_host_id(entry["host"], entry["port"]) == host_id:
+            return entry["token"]
+    return None
 
 
 def create_app():
@@ -45,10 +64,18 @@ def create_app():
             port_value = int(form["port"])
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError("port must be an integer") from exc
+        token = (form.get("token") or "").strip()
+        saved_id = (form.get("saved_host") or "").strip()
+        if not token and saved_id:
+            token = _saved_host_token(saved_id) or ""
+            if not token:
+                raise ValueError("unknown saved host")
+        if not token:
+            raise ValueError("token is required")
         config = ClientConfig(
             host=form["host"].strip(),
             port=port_value,
-            token=form["token"].strip(),
+            token=token,
             use_tls=not bool(form.get("not_safe")),
             fingerprint=(form.get("fingerprint") or "").strip() or None,
         )
@@ -60,8 +87,11 @@ def create_app():
         length = int(length) if length else None
         workers = int(form.get("workers") or 4)
         block_size = int(form.get("block_size") or 4 * 1024 * 1024)
-        if workers < 1:
-            raise ValueError("workers must be positive")
+        # One thread and several per-worker lists are allocated per worker, from an
+        # unauthenticated request, so the bound has to be enforced before the operation
+        # is created rather than by the remote server.
+        if workers < 1 or workers > MAX_WORKERS:
+            raise ValueError(f"workers must be between 1 and {MAX_WORKERS}")
         if block_size < 1:
             raise ValueError("block size must be positive")
         update_operation(
@@ -154,7 +184,7 @@ def create_app():
             ops = [dict(item) for item in reversed(list(operations.values()))]
         return render_template_string(
             TEMPLATE,
-            hosts=load_host_entries(),
+            hosts=[dict(entry, id=saved_host_id(entry["host"], entry["port"])) for entry in load_host_entries()],
             operations=ops[:20],
             human_size=human_size,
             time=time,
@@ -250,13 +280,13 @@ TEMPLATE = """
           <tr class="host-row"
               data-host="{{ host.host }}"
               data-port="{{ host.port }}"
-              data-token="{{ host.token }}"
+              data-host-id="{{ host.id }}"
               title="Click to fill the operation form">
             <td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td>
           </tr>
           {% endfor %}
         </table>
-        <p class="hint">Click a row to fill host, port and token into the operation form.</p>
+        <p class="hint">Click a row to use its saved token; the token itself is never sent to the browser.</p>
       </section>
       <section class="card">
         <h2>Operation</h2>
@@ -270,7 +300,8 @@ TEMPLATE = """
           </select>
           <label>Host</label><input id="op-host" name="host" value="127.0.0.1" required>
           <label>Port</label><input id="op-port" name="port" value="14605" required>
-          <label>Token</label><input id="op-token" name="token" required>
+          <label>Token</label><input id="op-token" name="token" placeholder="required, or click a saved host">
+          <input type="hidden" id="op-saved-host" name="saved_host" value="">
           <label id="source-label">Remote Source Path</label><input id="source-input" name="source" placeholder="/srv/files/movie.mkv">
           <label id="target-label">Local Target Path</label><input id="target-input" name="target" placeholder="./movie.mkv">
           <label>Offset</label><input name="offset" value="0">
@@ -343,6 +374,10 @@ TEMPLATE = """
     const opHost = document.getElementById('op-host');
     const opPort = document.getElementById('op-port');
     const opToken = document.getElementById('op-token');
+    const opSavedHost = document.getElementById('op-saved-host');
+    opToken.addEventListener('input', () => {
+      if (opToken.value) { opSavedHost.value = ''; }
+    });
 
     hostRows.forEach((row) => {
       row.addEventListener('click', () => {
@@ -350,7 +385,10 @@ TEMPLATE = """
         row.classList.add('selected');
         opHost.value = row.dataset.host || '';
         opPort.value = row.dataset.port || '';
-        opToken.value = row.dataset.token || '';
+        // The token stays on the server; only this opaque handle is sent back.
+        opSavedHost.value = row.dataset.hostId || '';
+        opToken.value = '';
+        opToken.placeholder = 'using the saved token';
         opHost.focus({ preventScroll: true });
         opHost.scrollIntoView({ behavior: 'smooth', block: 'center' });
       });

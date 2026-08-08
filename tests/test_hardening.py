@@ -393,5 +393,70 @@ class UploadCompletionTests(unittest.TestCase):
         self.assertEqual(sent.messages[0], {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
 
 
+class ChunkLengthTests(unittest.TestCase):
+    """The chunk length is client-controlled and must match the assigned remainder."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = Server("127.0.0.1", 0, "tok", use_tls=False, root=self.root)
+
+    def tearDown(self) -> None:
+        for session in list(self.server.sessions.values()):
+            session.state.close(remove_meta=True)
+        self._tmp.cleanup()
+
+    def _session(self):
+        request = {
+            "target": "upload.bin",
+            "file_size": 2 * MIN_BLOCK_SIZE,
+            "workers": 1,
+            "block_size": MIN_BLOCK_SIZE,
+        }
+        with _PatchedSend() as sent:
+            self.server._upload_prepare(_CollectingSocket(), request)
+        return self.server.sessions[sent.messages[0]["session"]]
+
+    def _run_with_chunk_length(self, length: int) -> None:
+        session = self._session()
+        original_recv = server_module.recv_message
+        received: list[int] = []
+        server_module.recv_message = lambda sock: {"action": "chunk", "length": length}
+        original_into_fd = server_module.recv_into_fd
+        server_module.recv_into_fd = lambda *args, **kwargs: received.append(args[3])
+        try:
+            with _PatchedSend():
+                self.server._run_upload_worker(_CollectingSocket(), session, 0)
+        finally:
+            server_module.recv_message = original_recv
+            server_module.recv_into_fd = original_into_fd
+
+    def test_short_chunk_is_rejected(self) -> None:
+        # Accepting it would mark the block done with unwritten bytes in the middle.
+        with self.assertRaises(server_module.ProtocolError):
+            self._run_with_chunk_length(MIN_BLOCK_SIZE - 1)
+
+    def test_oversized_chunk_is_rejected(self) -> None:
+        # Accepting it would write past the block, and past the declared file size.
+        with self.assertRaises(server_module.ProtocolError):
+            self._run_with_chunk_length(MIN_BLOCK_SIZE + 1)
+
+
+class ClientParameterTests(unittest.TestCase):
+    """A caller cannot be protected from its own arguments by the remote server."""
+
+    def test_worker_count_is_bounded_before_any_allocation(self) -> None:
+        from filetrans.client import ClientError, _check_transfer_parameters
+        from filetrans.protocol import MAX_WORKERS
+
+        _check_transfer_parameters(MAX_WORKERS, 1024)
+        with self.assertRaises(ClientError):
+            _check_transfer_parameters(MAX_WORKERS + 1, 1024)
+        with self.assertRaises(ClientError):
+            _check_transfer_parameters(0, 1024)
+        with self.assertRaises(ClientError):
+            _check_transfer_parameters(4, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
