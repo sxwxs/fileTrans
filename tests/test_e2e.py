@@ -10,7 +10,8 @@ import unittest
 from pathlib import Path
 
 from filetrans.client import ClientConfig, ClientError, client_get, client_put, remote_hash, remote_list
-from filetrans.server import Server
+from filetrans.server import Server, UploadSession
+from filetrans.transfer import TransferState
 
 
 def _free_port() -> int:
@@ -118,6 +119,48 @@ class EndToEndTests(unittest.TestCase):
             reply = recv_message(sock)
             self.assertFalse(reply["ok"])
             self.assertIn("protocol error", reply["error"])
+
+
+class SessionSweeperTests(unittest.TestCase):
+    """Idle sessions expire, but a session with a worker attached is never closed."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = Server("127.0.0.1", 0, "tok", use_tls=False, root=self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _session(self, name: str) -> UploadSession:
+        state = TransferState.prepare(self.root / name, 4096, 1, 4096)
+        session = UploadSession(name, state)
+        self.server.sessions[name] = session
+        return session
+
+    def test_idle_session_is_swept(self) -> None:
+        session = self._session("idle.bin")
+        session.touched_at = 0.0
+        self.assertEqual(self.server._sweep_once(time.time()), ["idle.bin"])
+        self.assertNotIn("idle.bin", self.server.sessions)
+
+    def test_session_with_active_worker_survives_a_long_block(self) -> None:
+        session = self._session("slow.bin")
+        with session.worker_active():
+            # Pretend the current block has been receiving for far longer than the TTL.
+            session.touched_at = 0.0
+            self.assertEqual(self.server._sweep_once(time.time()), [])
+            self.assertIn("slow.bin", self.server.sessions)
+            # The descriptor must still be usable by the in-flight recv_into_fd().
+            os.pwrite(session.state.file_fd, b"x", 0)
+        session.state.close(remove_meta=True)
+
+    def test_worker_activity_refreshes_the_timestamp(self) -> None:
+        session = self._session("busy.bin")
+        session.touched_at = 0.0
+        with session.worker_active():
+            self.assertGreater(session.touched_at, 0.0)
+        session.state.close(remove_meta=True)
 
 
 if __name__ == "__main__":

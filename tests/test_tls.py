@@ -82,6 +82,52 @@ class TlsMaterialTests(unittest.TestCase):
         self.assertEqual(formatted.count(":"), 31)
         self.assertEqual(tls.normalize_fingerprint(formatted.upper()), raw)
 
+    def test_mismatched_pair_is_regenerated(self) -> None:
+        # A cert from one process next to the key of another, as two concurrent first
+        # starts could produce; the pair must not be trusted just because both files exist.
+        staging = Path(self._tmp.name) / "staging"
+        staging.mkdir()
+        other_cert, other_key = staging / "c.pem", staging / "k.pem"
+        tls.generate_self_signed(other_cert, other_key)
+        tls.ensure_tls_material()
+        config.TLS_KEY_FILE.write_bytes(other_key.read_bytes())
+        self.assertFalse(tls._pair_is_usable(config.TLS_CERT_FILE, config.TLS_KEY_FILE))
+        tls.ensure_tls_material()
+        self.assertTrue(tls._pair_is_usable(config.TLS_CERT_FILE, config.TLS_KEY_FILE))
+
+    def test_truncated_key_is_regenerated(self) -> None:
+        tls.ensure_tls_material()
+        config.TLS_KEY_FILE.write_text("-----BEGIN PRIVATE KEY-----\ntruncated\n", encoding="utf-8")
+        tls.ensure_tls_material()
+        self.assertTrue(tls._pair_is_usable(config.TLS_CERT_FILE, config.TLS_KEY_FILE))
+
+    def test_existing_key_permissions_are_tightened(self) -> None:
+        tls.ensure_tls_material()
+        config.TLS_KEY_FILE.chmod(0o644)
+        tls.ensure_tls_material()
+        self.assertEqual(stat.S_IMODE(config.TLS_KEY_FILE.stat().st_mode), 0o600)
+
+    def test_concurrent_generation_yields_one_usable_pair(self) -> None:
+        import threading
+
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(6)
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=10)
+                tls.ensure_tls_material()
+            except BaseException as exc:  # pragma: no cover - failure detail
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(errors, [])
+        self.assertTrue(tls._pair_is_usable(config.TLS_CERT_FILE, config.TLS_KEY_FILE))
+
 
 class TlsPinningTests(unittest.TestCase):
     def setUp(self) -> None:

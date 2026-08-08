@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import stat
 import time
 from pathlib import Path
 
@@ -38,16 +39,34 @@ def _write_private_bytes(path: Path, payload: bytes) -> None:
         handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
+    harden_permissions(path)
+
+
+def harden_permissions(path: Path) -> bool:
+    """Force 0600 on a credential file, e.g. one left over by an older release.
+
+    Returns True when the mode actually had to be changed.
+    """
+    try:
+        current = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return False
+    if current == 0o600:
+        return False
     try:
         path.chmod(0o600)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def read_token() -> str | None:
     """Return the stored server token, or None when it has never been created."""
     if not TOKEN_FILE.exists():
         return None
+    # Releases before 0.2 created this file with the process umask, so tighten it here
+    # instead of only on the write path; an upgrade must not keep a world-readable token.
+    harden_permissions(TOKEN_FILE)
     token = TOKEN_FILE.read_text(encoding="utf-8").strip()
     return token or None
 
@@ -98,6 +117,7 @@ def load_host_entries() -> list[dict[str, str]]:
     ensure_config_dir()
     if not HOSTS_FILE.exists():
         return []
+    harden_permissions(HOSTS_FILE)
     entries: list[dict[str, str]] = []
     for line in HOSTS_FILE.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -111,6 +131,7 @@ def load_known_hosts() -> dict[str, str]:
     """Map of "host:port" to the pinned TLS certificate fingerprint."""
     if not KNOWN_HOSTS_FILE.exists():
         return {}
+    harden_permissions(KNOWN_HOSTS_FILE)
     known: dict[str, str] = {}
     for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):

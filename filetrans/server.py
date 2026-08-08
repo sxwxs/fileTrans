@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hmac
 import os
 import socket
@@ -27,9 +28,28 @@ class UploadSession:
         self.session_id = session_id
         self.state = state
         self.touched_at = time.time()
+        self.active_workers = 0
+        self.lock = threading.Lock()
 
     def touch(self) -> None:
         self.touched_at = time.time()
+
+    @contextlib.contextmanager
+    def worker_active(self):
+        """Mark the session busy so the sweeper cannot close the file descriptor in use."""
+        with self.lock:
+            self.active_workers += 1
+            self.touched_at = time.time()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.active_workers -= 1
+                self.touched_at = time.time()
+
+    def is_idle(self, cutoff: float) -> bool:
+        with self.lock:
+            return self.active_workers == 0 and self.touched_at < cutoff
 
     def summary(self) -> dict:
         snap = self.state.snapshot()
@@ -74,16 +94,27 @@ class Server:
             raise ServerError(f"path outside of served root: {raw_path}")
         return resolved
 
+    def _sweep_once(self, cutoff: float) -> list[str]:
+        """Close and forget sessions idle since before `cutoff`; returns the dropped ids.
+
+        Sessions with a worker attached are never swept: closing their file descriptor
+        while recv_into_fd() is still writing would corrupt the upload, and a single block
+        can legitimately take longer than the TTL.
+        """
+        with self.sessions_lock:
+            stale = [key for key, session in self.sessions.items() if session.is_idle(cutoff)]
+            dropped = [self.sessions.pop(key) for key in stale]
+            for key, pending in list(self.pending_uploads.items()):
+                if pending.created_at < cutoff:
+                    self.pending_uploads.pop(key, None)
+        for session in dropped:
+            session.state.close(remove_meta=False)
+        return stale
+
     def _sweep_sessions(self) -> None:
         while True:
             time.sleep(SESSION_SWEEP_INTERVAL)
-            cutoff = time.time() - SESSION_TTL
-            with self.sessions_lock:
-                stale = [key for key, session in self.sessions.items() if session.touched_at < cutoff]
-                for key in stale:
-                    self.sessions.pop(key).state.close(remove_meta=False)
-                for key in [k for k, p in self.pending_uploads.items() if p.created_at < cutoff]:
-                    self.pending_uploads.pop(key, None)
+            self._sweep_once(time.time() - SESSION_TTL)
 
     def serve_forever(self) -> None:
         context = create_server_context() if self.use_tls else None
@@ -317,12 +348,21 @@ class Server:
         worker_id = int(request["worker_id"])
         if worker_id < 0 or worker_id >= session.state.meta.worker_count:
             raise ServerError(f"invalid worker id: {worker_id}")
+        with session.worker_active():
+            self._run_upload_worker(sock, session, worker_id)
+        if session.state.is_complete():
+            with self.sessions_lock:
+                owned = self.sessions.pop(session.session_id, None)
+            if owned is not None:
+                owned.state.close(remove_meta=True)
+
+    def _run_upload_worker(self, sock: socket.socket, session: UploadSession, worker_id: int) -> None:
         while True:
             session.touch()
             task = session.state.assign(worker_id)
             if task is None:
                 send_message(sock, {"ok": True, "cmd": "done"})
-                break
+                return
             send_message(
                 sock,
                 {
@@ -336,20 +376,20 @@ class Server:
             request = recv_message(sock)
             if request.get("action") != "chunk":
                 raise ProtocolError("expected chunk payload")
+
+            def on_chunk(chunk: int) -> None:
+                session.state.advance(worker_id, chunk)
+                session.touch()
+
             recv_into_fd(
                 sock,
                 session.state.file_fd,
                 task.offset + task.resume_from,
                 int(request["length"]),
-                on_chunk=lambda chunk: session.state.advance(worker_id, chunk),
+                on_chunk=on_chunk,
             )
             session.state.complete(worker_id)
             send_message(sock, {"ok": True, **session.summary()})
-        if session.state.is_complete():
-            with self.sessions_lock:
-                owned = self.sessions.pop(session.session_id, None)
-            if owned is not None:
-                owned.state.close(remove_meta=True)
 
     def _store_session(self, session_id: str, state: TransferState) -> None:
         with self.sessions_lock:

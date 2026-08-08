@@ -10,6 +10,7 @@ connect when it changes afterwards.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
@@ -18,7 +19,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from .config import TLS_CERT_FILE, TLS_KEY_FILE, ensure_config_dir
+from .config import TLS_CERT_FILE, TLS_KEY_FILE, ensure_config_dir, harden_permissions
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX platforms
+    fcntl = None  # type: ignore[assignment]
 
 CERT_DAYS = 3650
 CERT_COMMON_NAME = "filetrans"
@@ -130,10 +136,7 @@ def _write_private_bytes(path: Path, payload: bytes) -> None:
         handle.write(payload)
         handle.flush()
         os.fsync(handle.fileno())
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    harden_permissions(path)
 
 
 def generate_self_signed(cert_path: Path, key_path: Path) -> None:
@@ -147,21 +150,61 @@ def generate_self_signed(cert_path: Path, key_path: Path) -> None:
     )
 
 
-def _needs_regeneration() -> bool:
-    if not TLS_CERT_FILE.exists() or not TLS_KEY_FILE.exists():
-        return True
+@contextlib.contextmanager
+def _generation_lock():
+    """Serialize certificate creation between concurrently starting servers."""
+    if fcntl is None:  # pragma: no cover - non-POSIX platforms
+        yield
+        return
+    lock_path = TLS_CERT_FILE.parent / "tls.lock"
+    fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
     try:
-        fingerprint = fingerprint_from_pem(TLS_CERT_FILE.read_text(encoding="utf-8"))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _pair_is_usable(cert_path: Path, key_path: Path) -> bool:
+    """True when certificate and key exist, match each other, and are not the legacy pair."""
+    if not cert_path.exists() or not key_path.exists():
+        return False
+    try:
+        if fingerprint_from_pem(cert_path.read_text(encoding="utf-8")) == LEGACY_CERT_FINGERPRINT:
+            return False
     except (OSError, ValueError):
-        return True
-    return fingerprint == LEGACY_CERT_FINGERPRINT
+        return False
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(cert_path), str(key_path))
+    except (ssl.SSLError, OSError, ValueError):
+        return False
+    return True
 
 
 def ensure_tls_material() -> tuple[str, str]:
-    """Return paths to the local certificate and key, creating them when needed."""
+    """Return paths to the local certificate and key, creating them when needed.
+
+    The two files are validated as a pair, so a half-written, mismatched or legacy set is
+    replaced instead of being trusted forever. Creation is serialized with a lock file and
+    published with atomic renames, so concurrent first starts cannot leave the certificate
+    of one process next to the key of another.
+    """
     ensure_config_dir()
-    if _needs_regeneration():
-        generate_self_signed(TLS_CERT_FILE, TLS_KEY_FILE)
+    if _pair_is_usable(TLS_CERT_FILE, TLS_KEY_FILE):
+        harden_permissions(TLS_KEY_FILE)
+        return str(TLS_CERT_FILE), str(TLS_KEY_FILE)
+    with _generation_lock():
+        # Another process may have generated the pair while we waited for the lock.
+        if not _pair_is_usable(TLS_CERT_FILE, TLS_KEY_FILE):
+            with tempfile.TemporaryDirectory(dir=str(TLS_CERT_FILE.parent)) as staging:
+                tmp_cert = Path(staging) / "cert.pem"
+                tmp_key = Path(staging) / "key.pem"
+                generate_self_signed(tmp_cert, tmp_key)
+                if not _pair_is_usable(tmp_cert, tmp_key):
+                    raise TLSError("generated TLS certificate and key do not match")
+                os.replace(tmp_key, TLS_KEY_FILE)
+                os.replace(tmp_cert, TLS_CERT_FILE)
+        harden_permissions(TLS_KEY_FILE)
     return str(TLS_CERT_FILE), str(TLS_KEY_FILE)
 
 

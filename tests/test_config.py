@@ -14,12 +14,20 @@ class ConfigTests(unittest.TestCase):
         base = Path(self._tmp.name)
         self._saved = {
             name: getattr(config, name)
-            for name in ("CONFIG_DIR", "TOKEN_FILE", "TOKEN_BACKUP_FILE", "HOSTS_FILE", "OPLOG_FILE")
+            for name in (
+                "CONFIG_DIR",
+                "TOKEN_FILE",
+                "TOKEN_BACKUP_FILE",
+                "HOSTS_FILE",
+                "KNOWN_HOSTS_FILE",
+                "OPLOG_FILE",
+            )
         }
         config.CONFIG_DIR = base / ".ft"
         config.TOKEN_FILE = config.CONFIG_DIR / "token.txt"
         config.TOKEN_BACKUP_FILE = config.CONFIG_DIR / "token.old.txt"
         config.HOSTS_FILE = config.CONFIG_DIR / "hosts.tsv"
+        config.KNOWN_HOSTS_FILE = config.CONFIG_DIR / "known-hosts.tsv"
         config.OPLOG_FILE = config.CONFIG_DIR / "operation.jl"
 
     def tearDown(self) -> None:
@@ -56,6 +64,25 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["token"], "tok2")
         self.assertEqual(entries[0]["note"], "lab renamed")
+
+    def test_upgrade_tightens_a_world_readable_token(self) -> None:
+        # Simulate a token file left behind by a release that used write_text().
+        config.ensure_config_dir()
+        config.TOKEN_FILE.write_text("legacy-token\n", encoding="utf-8")
+        config.TOKEN_FILE.chmod(0o644)
+        self.assertEqual(config.load_or_create_token(), "legacy-token")
+        self.assertEqual(stat.S_IMODE(config.TOKEN_FILE.stat().st_mode), 0o600)
+
+    def test_upgrade_tightens_other_credential_files(self) -> None:
+        config.ensure_config_dir()
+        config.HOSTS_FILE.write_text("h\t1\ttok\tnote\n", encoding="utf-8")
+        config.HOSTS_FILE.chmod(0o644)
+        config.KNOWN_HOSTS_FILE.write_text("h\t1\t" + "ab" * 32 + "\n", encoding="utf-8")
+        config.KNOWN_HOSTS_FILE.chmod(0o644)
+        config.load_host_entries()
+        config.load_known_hosts()
+        self.assertEqual(stat.S_IMODE(config.HOSTS_FILE.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(config.KNOWN_HOSTS_FILE.stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":
