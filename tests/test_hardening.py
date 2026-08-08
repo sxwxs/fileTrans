@@ -481,15 +481,27 @@ class ClientParameterTests(unittest.TestCase):
 
     def test_worker_count_is_bounded_before_any_allocation(self) -> None:
         from filetrans.client import ClientError, _check_transfer_parameters
-        from filetrans.protocol import MAX_WORKERS
+        from filetrans.protocol import MAX_WORKERS, MIN_BLOCK_SIZE
 
-        _check_transfer_parameters(MAX_WORKERS, 1024)
+        _check_transfer_parameters(MAX_WORKERS, MIN_BLOCK_SIZE)
         with self.assertRaises(ClientError):
-            _check_transfer_parameters(MAX_WORKERS + 1, 1024)
+            _check_transfer_parameters(MAX_WORKERS + 1, MIN_BLOCK_SIZE)
         with self.assertRaises(ClientError):
-            _check_transfer_parameters(0, 1024)
+            _check_transfer_parameters(0, MIN_BLOCK_SIZE)
         with self.assertRaises(ClientError):
             _check_transfer_parameters(4, 0)
+
+    def test_block_size_window_matches_the_server(self) -> None:
+        """The client used to accept sizes the server rejects, and sizes no meta can hold."""
+        from filetrans.client import ClientError, _check_transfer_parameters
+        from filetrans.protocol import MAX_BLOCK_SIZE, MIN_BLOCK_SIZE
+
+        _check_transfer_parameters(4, MIN_BLOCK_SIZE)
+        _check_transfer_parameters(4, MAX_BLOCK_SIZE)
+        with self.assertRaises(ClientError):
+            _check_transfer_parameters(4, MIN_BLOCK_SIZE - 1)
+        with self.assertRaises(ClientError):
+            _check_transfer_parameters(4, MAX_BLOCK_SIZE + 1)
 
 
 class DuplicateWorkerTests(unittest.TestCase):
@@ -633,3 +645,301 @@ class ConfigLockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LyingServerLengthTests(unittest.TestCase):
+    """A download must not trust the length the peer echoes back.
+
+    The client chooses the offset and the length; the server only repeats them. Accepting
+    a different value meant a short read left holes, a negative one wrote nothing, and a
+    long one overwrote the neighbouring blocks -- each of them ending as `status: ok` with
+    the meta file deleted, so the corruption was neither reported nor resumable.
+    """
+
+    FILE_SIZE = 300_000
+    BLOCK = 100_000
+
+    def _serve(self, announce):
+        from filetrans.protocol import recv_message, send_message
+
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        self.addCleanup(listener.close)
+
+        def handle(conn: socket.socket) -> None:
+            try:
+                with conn:
+                    recv_message(conn)
+                    send_message(conn, {"ok": True})
+                    while True:
+                        request = recv_message(conn)
+                        action = request.get("action")
+                        if action == "stat":
+                            send_message(
+                                conn,
+                                {
+                                    "ok": True,
+                                    "size": self.FILE_SIZE,
+                                    "is_dir": False,
+                                    "is_file": True,
+                                    "mtime": 0,
+                                    "path": "x",
+                                    "name": "x",
+                                },
+                            )
+                        elif action == "read":
+                            claimed = announce(request["length"])
+                            send_message(conn, {"ok": True, "length": claimed})
+                            if claimed > 0:
+                                conn.sendall(b"A" * claimed)
+                        else:
+                            send_message(conn, {"ok": True})
+            except (OSError, EOFError, Exception):
+                return
+
+        def accept_loop() -> None:
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        return listener.getsockname()[1]
+
+    def _run(self, announce):
+        from filetrans.client import ClientConfig, ClientError, client_get
+
+        port = self._serve(announce)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        target = Path(tmp.name) / "out.bin"
+        config = ClientConfig(host="127.0.0.1", port=port, token="t", use_tls=False)
+        with self.assertRaises(ClientError) as caught:
+            client_get(config, "/remote/x", str(target), workers=1, block_size=self.BLOCK, reporter=False)
+        self.assertIn("announced", str(caught.exception))
+        # The meta file survives so the next attempt resumes instead of starting over.
+        self.assertTrue((Path(tmp.name) / "out.bin.ft.meta").exists())
+
+    def test_short_length_is_rejected(self) -> None:
+        self._run(lambda requested: 10)
+
+    def test_negative_length_is_rejected(self) -> None:
+        self._run(lambda requested: -1)
+
+    def test_overlong_length_is_rejected(self) -> None:
+        self._run(lambda requested: requested + 500_000)
+
+    def test_recv_into_fd_refuses_a_negative_length(self) -> None:
+        from filetrans.protocol import ProtocolError, recv_into_fd
+
+        with self.assertRaises(ProtocolError):
+            recv_into_fd(socket.socket(), 1, 0, -1)
+
+
+class PrepareFailureLeakTests(unittest.TestCase):
+    """TransferState opens a descriptor and starts a thread before it can still fail."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _flushers() -> int:
+        return sum(1 for thread in threading.enumerate() if thread.name == "ft-meta-flusher")
+
+    def _open_fds(self) -> int:
+        try:
+            return len(os.listdir("/proc/self/fd"))
+        except OSError:  # pragma: no cover - non-Linux
+            self.skipTest("no /proc/self/fd on this platform")
+
+    def test_oversized_block_size_is_rejected_before_anything_is_created(self) -> None:
+        from filetrans.protocol import MAX_BLOCK_SIZE
+
+        fds, flushers = self._open_fds(), self._flushers()
+        with self.assertRaises(ValueError):
+            TransferState.prepare(self.root / "f.bin", 10 * 2**32, 1, MAX_BLOCK_SIZE + 1)
+        self.assertEqual(self._open_fds(), fds)
+        self.assertEqual(self._flushers(), flushers)
+        # The target used to be created and truncated to its full size first.
+        self.assertFalse((self.root / "f.bin").exists())
+
+    def test_a_failing_remote_hash_releases_the_descriptor_and_thread(self) -> None:
+        target = self.root / "g.bin"
+        target.write_bytes(b"x" * 1000)
+        fds, flushers = self._open_fds(), self._flushers()
+
+        def boom(offset: int, length: int) -> str:
+            raise KeyError((offset, length))
+
+        with self.assertRaises(KeyError):
+            TransferState.prepare(target, 5000, 1, 1000, remote_hash=boom, existing_size=1000)
+        self.assertEqual(self._open_fds(), fds)
+        self.assertEqual(self._flushers(), flushers)
+
+
+class ServerResourceExhaustionTests(unittest.TestCase):
+    """The prepare-time leaks above were reachable from an authenticated client."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = Server("127.0.0.1", 0, "tok", use_tls=False, root=self.root)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    @staticmethod
+    def _flushers() -> int:
+        return sum(1 for thread in threading.enumerate() if thread.name == "ft-meta-flusher")
+
+    def test_repeated_oversized_prepares_leak_nothing(self) -> None:
+        from filetrans.protocol import MAX_BLOCK_SIZE
+
+        flushers = self._flushers()
+        for index in range(3):
+            with _PatchedSend():
+                with self.assertRaises(ServerError):
+                    self.server._upload_prepare(
+                        _CollectingSocket(),
+                        {
+                            "target": f"big{index}.bin",
+                            "file_size": 10 * 2**32,
+                            "workers": 1,
+                            "block_size": MAX_BLOCK_SIZE + 1,
+                        },
+                    )
+        self.assertEqual(self._flushers(), flushers)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [])
+
+    def test_missing_hash_entries_are_rejected_without_leaking(self) -> None:
+        target = self.root / "resume.bin"
+        target.write_bytes(b"z" * (MIN_BLOCK_SIZE * 2))
+        with _PatchedSend() as sent:
+            self.server._upload_prepare(
+                _CollectingSocket(),
+                {
+                    "target": "resume.bin",
+                    "file_size": MIN_BLOCK_SIZE * 4,
+                    "workers": 1,
+                    "block_size": MIN_BLOCK_SIZE,
+                },
+            )
+        session = sent.messages[-1]["session"]
+        self.assertIn("need_hashes", sent.messages[-1])
+
+        flushers = self._flushers()
+        with _PatchedSend():
+            with self.assertRaises(ServerError):
+                # An entry the client simply omitted used to surface as a KeyError raised
+                # from inside TransferState.prepare(), leaking its fd and flusher thread.
+                self.server._upload_hashes(_CollectingSocket(), {"session": session, "hashes": []})
+        self.assertEqual(self._flushers(), flushers)
+
+
+class ConfigLockReentrancyTests(unittest.TestCase):
+    """flock() is per open file description, so nesting used to deadlock."""
+
+    def setUp(self) -> None:
+        from filetrans import config
+
+        self.config = config
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.KNOWN_HOSTS_FILE, config.HOSTS_FILE)
+        config.CONFIG_DIR = base
+        config.KNOWN_HOSTS_FILE = base / "known-hosts.tsv"
+        config.HOSTS_FILE = base / "hosts.tsv"
+
+    def tearDown(self) -> None:
+        self.config.CONFIG_DIR, self.config.KNOWN_HOSTS_FILE, self.config.HOSTS_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_nested_config_lock_does_not_deadlock(self) -> None:
+        done = threading.Event()
+
+        def nest() -> None:
+            with self.config.config_lock():
+                with self.config.config_lock():
+                    with self.config.config_lock():
+                        pass
+            done.set()
+
+        thread = threading.Thread(target=nest, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertTrue(done.is_set(), "nested config_lock() deadlocked")
+
+    def test_public_helpers_may_be_called_under_the_lock(self) -> None:
+        done = threading.Event()
+
+        def nest() -> None:
+            with self.config.config_lock():
+                self.config.save_host_entry("h", 1, "tok", "note")
+                self.config.save_known_host("h", 1, "ab" * 32)
+            done.set()
+
+        thread = threading.Thread(target=nest, daemon=True)
+        thread.start()
+        thread.join(timeout=10)
+        self.assertTrue(done.is_set(), "calling a public helper under the lock deadlocked")
+        self.assertEqual(self.config.known_host_fingerprint("h", 1), "ab" * 32)
+
+    def test_the_lock_is_released_after_nesting(self) -> None:
+        with self.config.config_lock():
+            with self.config.config_lock():
+                pass
+        # A leaked depth counter would make every later acquisition a silent no-op.
+        self.assertEqual(getattr(self.config._lock_depth, "value", 0), 0)
+
+
+class TsvInjectionTests(unittest.TestCase):
+    """Saved entries are stored as TSV, so separators in a field forge extra rows."""
+
+    def setUp(self) -> None:
+        from filetrans import config
+
+        self.config = config
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.HOSTS_FILE, config.KNOWN_HOSTS_FILE)
+        config.CONFIG_DIR = base
+        config.HOSTS_FILE = base / "hosts.tsv"
+        config.KNOWN_HOSTS_FILE = base / "known-hosts.tsv"
+
+    def tearDown(self) -> None:
+        self.config.CONFIG_DIR, self.config.HOSTS_FILE, self.config.KNOWN_HOSTS_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_a_newline_in_the_host_cannot_forge_a_second_entry(self) -> None:
+        with self.assertRaises(ValueError):
+            self.config.save_host_entry("evil\thost\nattacker.example", 22, "tok", "n")
+        self.assertEqual(self.config.load_host_entries(), [])
+
+    def test_a_newline_in_the_token_cannot_forge_a_second_entry(self) -> None:
+        with self.assertRaises(ValueError):
+            self.config.save_host_entry("h", 1, "tok\nother.example\t2\tstolen", "n")
+        self.assertEqual(self.config.load_host_entries(), [])
+
+    def test_a_note_keeps_working_with_separators_collapsed(self) -> None:
+        self.config.save_host_entry("h", 1, "tok", "a\tb\nc")
+        entries = self.config.load_host_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["note"], "a b c")
+        self.assertEqual(entries[0]["token"], "tok")
+
+    def test_replacing_an_entry_still_deduplicates(self) -> None:
+        self.config.save_host_entry("h", 1, "tok1", "one")
+        self.config.save_host_entry("h", 1, "tok2", "two")
+        entries = self.config.load_host_entries()
+        self.assertEqual([e["token"] for e in entries], ["tok2"])
+
+    def test_known_hosts_rejects_separators_too(self) -> None:
+        with self.assertRaises(ValueError):
+            self.config.save_known_host("h\nevil.example\t1\t" + "cd" * 32, 1, "ab" * 32)

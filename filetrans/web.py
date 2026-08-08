@@ -207,16 +207,15 @@ def create_app():
 
     @app.post("/hosts")
     def add_host():
+        # host and token were read outside the guard before, so a request missing either
+        # raised a KeyError and came back as a 500 instead of the intended 400.
         try:
+            host_value = request.form["host"]
+            token_value = request.form["token"]
             port_value = _check_port(int(request.form["port"]))
-        except (KeyError, ValueError):
-            return "port must be an integer between 1 and 65535", 400
-        save_host_entry(
-            request.form["host"].strip(),
-            port_value,
-            request.form["token"].strip(),
-            request.form.get("note", ""),
-        )
+            save_host_entry(host_value, port_value, token_value, request.form.get("note", ""))
+        except (KeyError, ValueError) as exc:
+            return f"invalid request: {exc}", 400
         return redirect(url_for("index"))
 
     @app.post("/ops")

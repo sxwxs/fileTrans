@@ -145,3 +145,44 @@ class WebUiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(HAS_FLASK, "flask is not installed")
+class HostFormValidationTests(unittest.TestCase):
+    """Missing or malformed fields must be a 400, not a 500."""
+
+    def setUp(self) -> None:
+        from filetrans.web import create_app
+
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.HOSTS_FILE, config.OPLOG_FILE)
+        config.CONFIG_DIR = base
+        config.HOSTS_FILE = base / "hosts.tsv"
+        config.OPLOG_FILE = base / "operation.jl"
+        self.client = create_app().test_client()
+
+    def tearDown(self) -> None:
+        config.CONFIG_DIR, config.HOSTS_FILE, config.OPLOG_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_missing_host_is_a_bad_request(self) -> None:
+        # host and token were read outside the try block, so their KeyError became a 500.
+        response = self.client.post("/hosts", data={"port": "14605", "token": "t"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_missing_token_is_a_bad_request(self) -> None:
+        response = self.client.post("/hosts", data={"host": "h", "port": "14605"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_out_of_range_port_is_a_bad_request(self) -> None:
+        response = self.client.post("/hosts", data={"host": "h", "port": "99999", "token": "t"})
+        self.assertEqual(response.status_code, 400)
+
+    def test_separator_in_a_field_is_a_bad_request(self) -> None:
+        response = self.client.post(
+            "/hosts",
+            data={"host": "h\nevil.example\t1\tstolen", "port": "1", "token": "t"},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(config.load_host_entries(), [])

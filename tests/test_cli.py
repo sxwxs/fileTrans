@@ -177,3 +177,82 @@ class CliClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokenDisclosureTests(unittest.TestCase):
+    """The token is a bearer credential; printing it on every start leaks it to logs.
+
+    Under systemd, docker or CI the startup banner is retained far longer, and far more
+    widely, than the 0600 file the token lives in.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.TOKEN_FILE, config.TOKEN_BACKUP_FILE)
+        config.CONFIG_DIR = base
+        config.TOKEN_FILE = base / "token.txt"
+        config.TOKEN_BACKUP_FILE = base / "token.old.txt"
+
+    def tearDown(self) -> None:
+        config.CONFIG_DIR, config.TOKEN_FILE, config.TOKEN_BACKUP_FILE = self._saved
+        self._tmp.cleanup()
+
+    def _run_server_banner(self, argv: list[str]) -> str:
+        """Run main() far enough to print the banner, then stop before serve()."""
+        import filetrans.cli as cli
+
+        calls: list[tuple] = []
+
+        def fake_serve(*args, **kwargs):
+            calls.append((args, kwargs))
+
+        saved = cli.serve
+        cli.serve = fake_serve
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                main(argv)
+        finally:
+            cli.serve = saved
+        self.assertTrue(calls, "the server never started")
+        return buf.getvalue()
+
+    def test_a_freshly_created_token_is_shown_once(self) -> None:
+        port = str(_free_port())
+        output = self._run_server_banner(["-a", "0.0.0.0", "-p", port, "-n", "--root", self._tmp.name])
+        token = config.read_token()
+        self.assertIsNotNone(token)
+        self.assertIn(token, output)
+
+    def test_an_existing_token_is_not_printed_again(self) -> None:
+        token = config.load_or_create_token()
+        port = str(_free_port())
+        output = self._run_server_banner(["-a", "0.0.0.0", "-p", port, "-n", "--root", self._tmp.name])
+        self.assertNotIn(token, output)
+        self.assertIn("token file:", output)
+        self.assertIn("--show-token", output)
+
+    def test_an_explicit_token_is_never_printed(self) -> None:
+        port = str(_free_port())
+        output = self._run_server_banner(
+            ["-a", "0.0.0.0", "-p", port, "-n", "-k", "supersecret", "--root", self._tmp.name]
+        )
+        self.assertNotIn("supersecret", output)
+
+    def test_rotation_shows_the_new_token(self) -> None:
+        config.load_or_create_token()
+        port = str(_free_port())
+        output = self._run_server_banner(
+            ["-a", "0.0.0.0", "-p", port, "-n", "-r", "--root", self._tmp.name]
+        )
+        self.assertIn("token rotated", output)
+        self.assertIn(config.read_token(), output)
+
+    def test_show_token_prints_it_on_demand(self) -> None:
+        token = config.load_or_create_token()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = main(["--show-token"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), token)

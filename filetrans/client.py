@@ -13,7 +13,9 @@ from pathlib import Path
 from .config import known_host_fingerprint, pin_known_host
 from .protocol import (
     MAX_BLOCK_COUNT,
+    MAX_BLOCK_SIZE,
     MAX_WORKERS,
+    MIN_BLOCK_SIZE,
     recv_into_fd,
     recv_message,
     send_file_range,
@@ -181,6 +183,12 @@ def _check_transfer_parameters(workers: int, block_size: int, file_size: int | N
         raise ClientError(f"worker count must be between 1 and {MAX_WORKERS}: {workers}")
     if block_size < 1:
         raise ClientError(f"block size must be positive: {block_size}")
+    # Matching the server's window exactly, so a transfer that starts here is never
+    # rejected halfway through by the peer.
+    if block_size < MIN_BLOCK_SIZE:
+        raise ClientError(f"block size must be at least {MIN_BLOCK_SIZE} bytes: {block_size}")
+    if block_size > MAX_BLOCK_SIZE:
+        raise ClientError(f"block size must be at most {MAX_BLOCK_SIZE} bytes: {block_size}")
     if file_size is not None:
         # The size comes from the peer and the block size from the caller, so the block
         # count is neither party's alone; MetaInfo.create() allocates a list and a
@@ -241,11 +249,24 @@ def client_get(
                         },
                     )
                     header = _expect_ok(sock)
+                    # The server chose neither the offset nor the length; it is only
+                    # echoing back what we asked for. A shorter value would have the
+                    # block marked done with bytes missing, a negative one with nothing
+                    # written at all, and a longer one would overwrite the neighbouring
+                    # blocks and grow the file past its real size -- all of which end as
+                    # a reported success with a corrupt result, because the meta file is
+                    # deleted once every block claims to be done.
+                    announced = int(header["length"])
+                    if announced != task.remaining:
+                        raise ClientError(
+                            f"server announced {announced} bytes for a {task.remaining} byte "
+                            f"request at offset {task.offset + task.resume_from} of {remote_path}"
+                        )
                     recv_into_fd(
                         sock,
                         state.file_fd,
                         task.offset + task.resume_from,
-                        header["length"],
+                        announced,
                         on_chunk=lambda chunk: state.advance(worker_id, chunk),
                     )
                     state.complete(worker_id)

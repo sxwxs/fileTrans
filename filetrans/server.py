@@ -13,6 +13,8 @@ from pathlib import Path
 from .meta import STATUS_DONE, meta_path_for
 from .protocol import (
     MAX_BLOCK_COUNT,
+    MAX_BLOCK_SIZE,
+    MAX_FILE_SIZE,
     MAX_MESSAGE_SIZE,
     MAX_WORKERS,
     MIN_BLOCK_SIZE,
@@ -32,7 +34,7 @@ SESSION_SWEEP_INTERVAL = 60.0
 # Upload parameters come from an authenticated but otherwise untrusted client and drive
 # allocations on this side, so they are bounded rather than merely checked for positivity.
 # The values themselves are defined next to the protocol; see filetrans/protocol.py.
-__all__ = ["MAX_WORKERS", "MIN_BLOCK_SIZE", "MAX_BLOCK_COUNT", "Server", "ServerError"]
+__all__ = ["MAX_WORKERS", "MIN_BLOCK_SIZE", "MAX_BLOCK_SIZE", "MAX_BLOCK_COUNT", "Server", "ServerError"]
 
 
 class ServerError(RuntimeError):
@@ -348,12 +350,16 @@ class Server:
         file_size = int(request["file_size"])
         workers = int(request["workers"])
         block_size = int(request["block_size"])
-        if file_size < 0:
+        if file_size < 0 or file_size > MAX_FILE_SIZE:
             raise ServerError(f"invalid file size: {file_size}")
         if workers < 1 or workers > MAX_WORKERS:
             raise ServerError(f"worker count must be between 1 and {MAX_WORKERS}: {workers}")
         if block_size < MIN_BLOCK_SIZE:
             raise ServerError(f"block size must be at least {MIN_BLOCK_SIZE} bytes: {block_size}")
+        # The upper bound is what the meta header can hold; without it TransferState has
+        # already created and truncated the target before struct.pack() rejects the value.
+        if block_size > MAX_BLOCK_SIZE:
+            raise ServerError(f"block size must be at most {MAX_BLOCK_SIZE} bytes: {block_size}")
         block_count = -(-file_size // block_size) if file_size else 0
         if block_count > MAX_BLOCK_COUNT:
             raise ServerError(
@@ -385,7 +391,17 @@ class Server:
     def _upload_hashes(self, sock: socket.socket, request: dict) -> None:
         session_id = request["session"]
         pending = self._get_pending_upload(session_id)
-        hashes = {(item["offset"], item["length"]): item["sha256"] for item in request["hashes"]}
+        raw = request.get("hashes")
+        if not isinstance(raw, list):
+            raise ServerError("hashes must be a list")
+        hashes = {(item["offset"], item["length"]): item["sha256"] for item in raw}
+        # _prepare_state() looks these up from inside TransferState.prepare(), which by
+        # then holds an open descriptor and a running flusher thread; a KeyError escaping
+        # from there used to leak both. Validate the set up front instead.
+        required = self._collect_hash_ranges(pending.file_size, pending.block_size, pending.existing_size)
+        missing = [item for item in required if (item["offset"], item["length"]) not in hashes]
+        if missing:
+            raise ServerError(f"missing {len(missing)} hash entr(y/ies) for session {session_id}")
         state = self._prepare_state(
             pending.target,
             pending.file_size,

@@ -16,7 +16,7 @@ from .meta import (
     STATUS_WAIT_HASH,
     meta_path_for,
 )
-from .protocol import sha256_fd
+from .protocol import MAX_BLOCK_SIZE, MAX_FILE_SIZE, sha256_fd
 
 
 def human_size(value: float) -> str:
@@ -52,15 +52,39 @@ class TransferState:
         # root check and this open.
         flags = os.O_RDWR | os.O_CREAT | (getattr(os, "O_NOFOLLOW", 0) if no_follow else 0)
         self.file_fd = os.open(target, flags, 0o644)
-        os.ftruncate(self.file_fd, meta.file_size)
-        self.done_bytes = 0
-        self.worker_done = [0] * meta.worker_count
-        self.worker_tasks: dict[int, TransferTask] = {}
-        self.resume_map: dict[int, int] = {}
         self.stop_flusher = threading.Event()
         self.flusher = threading.Thread(target=self._flush_loop, name="ft-meta-flusher", daemon=True)
-        self._bootstrap_progress()
+        # Everything that can still fail runs before the flusher exists, and is undone by
+        # _abort() if it does: an exception here leaves no caller holding the object, so
+        # the descriptor and the thread would otherwise be leaked for the process
+        # lifetime. A peer that can trigger the failure repeatedly could then exhaust both.
+        try:
+            os.ftruncate(self.file_fd, meta.file_size)
+            self.done_bytes = 0
+            self.worker_done = [0] * meta.worker_count
+            self.worker_tasks: dict[int, TransferTask] = {}
+            self.resume_map: dict[int, int] = {}
+            self._bootstrap_progress()
+        except BaseException:
+            self._abort()
+            raise
         self.flusher.start()
+
+    def _abort(self) -> None:
+        """Release the descriptor and the flusher without touching the meta file.
+
+        Used on construction and preparation failures, where the meta file may be exactly
+        what could not be written; close() would try to write it again and mask the
+        original error.
+        """
+        self._closed = True
+        self.stop_flusher.set()
+        if self.flusher.is_alive():
+            self.flusher.join(timeout=5)
+        try:
+            os.close(self.file_fd)
+        except OSError:
+            pass
 
     @classmethod
     def prepare(
@@ -79,6 +103,10 @@ class TransferState:
             raise ValueError(f"worker count must be positive: {worker_count}")
         if block_size < 1:
             raise ValueError(f"block size must be positive: {block_size}")
+        if block_size > MAX_BLOCK_SIZE:
+            raise ValueError(f"block size must be at most {MAX_BLOCK_SIZE}: {block_size}")
+        if file_size < 0 or file_size > MAX_FILE_SIZE:
+            raise ValueError(f"file size out of range: {file_size}")
         meta_path = meta_path_for(target)
         if meta_path.exists():
             meta = MetaInfo.load(meta_path, no_follow=no_follow)
@@ -99,9 +127,15 @@ class TransferState:
             no_follow=no_follow,
         )
         state = cls(target, meta, no_follow=no_follow)
-        if actual_existing_size and remote_hash is not None:
-            state._verify_existing_prefix(actual_existing_size, remote_hash)
-        state.flush()
+        try:
+            if actual_existing_size and remote_hash is not None:
+                state._verify_existing_prefix(actual_existing_size, remote_hash)
+            state.flush()
+        except BaseException:
+            # remote_hash reaches out to the peer and flush() writes the meta file, so
+            # both can fail after the descriptor and the flusher already exist.
+            state._abort()
+            raise
         return state
 
     def _bootstrap_progress(self) -> None:

@@ -36,6 +36,10 @@ LOCK_TIMEOUT = 30.0
 # Threads of one process share the config files just as separate processes do, and on a
 # platform where no interprocess lock is available this is still the guarantee that holds.
 _thread_lock = threading.RLock()
+# flock() is per open file description, not per thread, so a nested config_lock() would
+# take the RLock without contention and then block forever on its own file lock. The
+# depth counter makes reentry a no-op instead of a deadlock.
+_lock_depth = threading.local()
 
 
 def _lock_file_exclusive(fd: int) -> bool:
@@ -72,8 +76,8 @@ def interprocess_locking_available() -> bool:
 def config_lock():
     """Serialize read-modify-write cycles on the config files.
 
-    Not reentrant across the file lock: helpers that already run under the lock must call
-    the `_locked` variants instead of the public functions.
+    Reentrant: a nested call inside the same thread reuses the lock already held, so
+    helpers may call either the public functions or the `_locked` variants.
 
     `pin_known_host()` depends on this being a real mutual exclusion, so the lock is not
     silently skipped when `fcntl` is missing: threads are always serialized by
@@ -83,12 +87,23 @@ def config_lock():
     """
     ensure_config_dir()
     with _thread_lock:
+        depth = getattr(_lock_depth, "value", 0)
+        if depth:
+            # The file lock is already held by this thread further up the stack.
+            _lock_depth.value = depth + 1
+            try:
+                yield
+            finally:
+                _lock_depth.value = depth
+            return
         fd = os.open(CONFIG_DIR / LOCK_FILE.name, os.O_RDWR | os.O_CREAT, 0o600)
         locked = False
         try:
             locked = _lock_file_exclusive(fd)
+            _lock_depth.value = 1
             yield
         finally:
+            _lock_depth.value = 0
             if locked:
                 _unlock_file(fd)
             os.close(fd)
@@ -196,13 +211,31 @@ def append_operation_log(entry: dict) -> None:
         handle.write("\n")
 
 
+def _tsv_field(value: object, *, name: str) -> str:
+    """Normalize one TSV cell, refusing separators that would forge extra rows.
+
+    Only `note` used to be sanitized, so a host or token containing a tab or newline
+    could inject whole additional entries into hosts.tsv -- and, because the dedup key is
+    the first two columns, silently defeat the replace-existing-entry logic as well.
+    """
+    text = str(value).strip()
+    if any(char in text for char in "\t\r\n"):
+        raise ValueError(f"{name} must not contain tabs or newlines: {text!r}")
+    return text
+
+
 def save_host_entry(host: str, port: int, token: str, note: str) -> None:
+    host = _tsv_field(host, name="host")
+    token = _tsv_field(token, name="token")
+    # The note is free-form text, so collapse separators there instead of rejecting it.
+    note = str(note).replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+    port_text = str(int(port))
     with config_lock():
         rows = []
         if HOSTS_FILE.exists():
             rows = [line.rstrip("\n") for line in HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-        entry = "\t".join([host, str(port), token, note.replace("\t", " ").strip()])
-        rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+        entry = "\t".join([host, port_text, token, note])
+        rows = [row for row in rows if row.split("\t")[:2] != [host, port_text]]
         rows.append(entry)
         _write_private(HOSTS_FILE, "\n".join(rows) + ("\n" if rows else ""))
 
@@ -248,11 +281,14 @@ def save_known_host(host: str, port: int, fingerprint: str) -> None:
 
 
 def _save_known_host_locked(host: str, port: int, fingerprint: str) -> None:
+    host = _tsv_field(host, name="host")
+    port_text = str(int(port))
+    value = _tsv_field(fingerprint, name="fingerprint").lower()
     rows = []
     if KNOWN_HOSTS_FILE.exists():
         rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
-    rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
+    rows = [row for row in rows if row.split("\t")[:2] != [host, port_text]]
+    rows.append("\t".join([host, port_text, value]))
     _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
 
 

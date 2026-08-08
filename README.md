@@ -15,10 +15,20 @@ Key behaviors:
 - Block-based parallel transfer with resumable `.ft.meta` files. Worker count, block size and
   block count are bounded on both ends from a single set of limits in `filetrans/protocol.py`;
   the block ceiling is derived from the protocol message limit, so an accepted transfer can
-  never produce a hash exchange the peer rejects as too large. `.ft.meta` files are validated
-  on load, and states that only exist while a transfer runs are reset to pending on resume.
+  never produce a hash exchange the peer rejects as too large. The block size window
+  (`MIN_BLOCK_SIZE`..`MAX_BLOCK_SIZE`) is the same on both sides, and its upper bound is what
+  the meta header can actually store, so a transfer never fails after the target file has
+  already been created. `.ft.meta` files are validated on load, and states that only exist
+  while a transfer runs are reset to pending on resume.
+- Every announced length is checked against the length that was requested, in both
+  directions. A peer that reports a shorter, longer or negative range has its transfer
+  aborted with the `.ft.meta` file kept for resume, instead of the range being marked done
+  with bytes missing or with neighbouring blocks overwritten.
 - Token-based authentication. The server generates a random token on first run and stores it
-  in `~/.ft/token.txt` (mode `0600`); later starts reuse it and print it at startup.
+  in `~/.ft/token.txt` (mode `0600`). The token is printed only when it is newly created or
+  rotated — a normal restart prints just the file path, so the credential does not end up in
+  journald, docker logs or a CI transcript on every boot. Use `--show-token` to print it on
+  demand.
 - `--root DIR` confines all server file access to `DIR`. Without it the server exposes the
   whole filesystem to anyone holding the token, so it is strongly recommended.
 
@@ -26,6 +36,8 @@ Key behaviors:
 
 ```bash
 ft --root /srv/files            # first run creates ~/.ft/token.txt and prints the token
+ft --root /srv/files            # later starts do not reprint it
+ft --show-token                 # print the stored token on demand
 ft --root /srv/files -r         # rotate: new random token, old one kept in ~/.ft/token.old.txt
 ft -a 10.0.0.2 -k TOKEN -m list # clients may pass a token explicitly with -k
 ```

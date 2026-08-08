@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .client import ClientConfig, client_get, client_put, remote_hash, remote_list
-from .config import TOKEN_FILE, load_or_create_token, rotate_token
+from .config import TOKEN_FILE, load_or_create_token, read_token, rotate_token
 from .meta import MetaInfo, STATUS_NAMES
 from .server import serve
 from .tls import format_fingerprint, server_fingerprint
@@ -66,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print the local server TLS certificate fingerprint and exit",
     )
+    parser.add_argument(
+        "--show-token",
+        action="store_true",
+        help="print the stored server token and exit",
+    )
     return parser
 
 
@@ -114,9 +119,16 @@ def run_client(args: argparse.Namespace, token: str) -> int:
     raise SystemExit(f"unsupported mode: {args.m}")
 
 
-def run_server(args: argparse.Namespace, token: str) -> int:
-    print(f"token: {token}")
+def run_server(args: argparse.Namespace, token: str, reveal_token: bool) -> int:
+    # The token is a bearer credential and this line ends up in journald, docker logs or a
+    # CI transcript on every restart, which outlives the 0600 file it is stored in. Show
+    # it only when the operator cannot know it yet -- a fresh install or an explicit
+    # rotation -- and point at the file (or --show-token) otherwise.
+    if reveal_token:
+        print(f"token: {token}")
     print(f"token file: {TOKEN_FILE}")
+    if not reveal_token:
+        print("run with --show-token to print the token")
     if not args.n:
         print(f"tls fingerprint: {format_fingerprint(server_fingerprint())}")
     if args.root is None:
@@ -139,6 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.show_fingerprint:
         print(format_fingerprint(server_fingerprint()))
         return 0
+    if args.show_token:
+        print(load_or_create_token(args.k))
+        return 0
     if args.w < 1:
         raise SystemExit("worker count (-w) must be positive")
     if args.b < 1:
@@ -149,11 +164,15 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("--rotate-token only applies to server mode")
         token = rotate_token()
         print("token rotated")
+        reveal_token = True
     else:
+        # A token that already existed is not news; one created by this very invocation
+        # has to be shown once or the operator has no way to reach the server.
+        reveal_token = read_token() is None and not args.k
         token = load_or_create_token(args.k)
     try:
         if is_server:
-            return run_server(args, token)
+            return run_server(args, token, reveal_token)
         return run_client(args, token)
     except KeyboardInterrupt:
         return 130
