@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hmac
 import os
 import socket
 import threading
+import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .meta import meta_path_for
@@ -12,11 +14,22 @@ from .protocol import ProtocolError, recv_into_fd, recv_message, send_file_range
 from .tls import create_server_context
 from .transfer import TransferState
 
+SESSION_TTL = 3600.0
+SESSION_SWEEP_INTERVAL = 60.0
+
+
+class ServerError(RuntimeError):
+    """Raised when a request cannot be served; reported back to the client."""
+
 
 class UploadSession:
     def __init__(self, session_id: str, state: TransferState):
         self.session_id = session_id
         self.state = state
+        self.touched_at = time.time()
+
+    def touch(self) -> None:
+        self.touched_at = time.time()
 
     def summary(self) -> dict:
         snap = self.state.snapshot()
@@ -34,25 +47,56 @@ class PendingUpload:
     workers: int
     block_size: int
     existing_size: int
+    created_at: float = field(default_factory=time.time)
 
 
 class Server:
-    def __init__(self, host: str, port: int, token: str, use_tls: bool):
+    def __init__(self, host: str, port: int, token: str, use_tls: bool, root: Path | None = None):
         self.host = host
         self.port = port
         self.token = token
         self.use_tls = use_tls
+        self.root = Path(root).expanduser().resolve() if root is not None else None
         self.sessions: dict[str, UploadSession] = {}
         self.pending_uploads: dict[str, PendingUpload] = {}
         self.sessions_lock = threading.Lock()
 
+    def resolve(self, raw_path: str | None, *, default: str = ".") -> Path:
+        """Resolve a client supplied path, refusing to escape the configured root."""
+        candidate = Path(raw_path or default).expanduser()
+        if self.root is None:
+            return candidate
+        if candidate.is_absolute():
+            resolved = candidate.resolve()
+        else:
+            resolved = (self.root / candidate).resolve()
+        if resolved != self.root and self.root not in resolved.parents:
+            raise ServerError(f"path outside of served root: {raw_path}")
+        return resolved
+
+    def _sweep_sessions(self) -> None:
+        while True:
+            time.sleep(SESSION_SWEEP_INTERVAL)
+            cutoff = time.time() - SESSION_TTL
+            with self.sessions_lock:
+                stale = [key for key, session in self.sessions.items() if session.touched_at < cutoff]
+                for key in stale:
+                    self.sessions.pop(key).state.close(remove_meta=False)
+                for key in [k for k, p in self.pending_uploads.items() if p.created_at < cutoff]:
+                    self.pending_uploads.pop(key, None)
+
     def serve_forever(self) -> None:
         context = create_server_context() if self.use_tls else None
+        threading.Thread(target=self._sweep_sessions, name="ft-session-sweeper", daemon=True).start()
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listener.bind((self.host, self.port))
             listener.listen()
-            print(f"filetrans server listening on {self.host}:{self.port} tls={'on' if self.use_tls else 'off'}")
+            root_text = str(self.root) if self.root is not None else "unrestricted"
+            print(
+                f"filetrans server listening on {self.host}:{self.port} "
+                f"tls={'on' if self.use_tls else 'off'} root={root_text}"
+            )
             while True:
                 conn, _addr = listener.accept()
                 thread = threading.Thread(target=self._handle, args=(conn, context), daemon=True)
@@ -64,7 +108,9 @@ class Server:
                 sock = context.wrap_socket(conn, server_side=True) if context is not None else conn
                 with sock:
                     auth = recv_message(sock)
-                    if auth.get("action") != "auth" or auth.get("token") != self.token:
+                    token = auth.get("token")
+                    valid = isinstance(token, str) and hmac.compare_digest(token, self.token)
+                    if auth.get("action") != "auth" or not valid:
                         send_message(sock, {"ok": False, "error": "auth failed"})
                         return
                     send_message(sock, {"ok": True})
@@ -74,28 +120,33 @@ class Server:
                         except EOFError:
                             return
                         action = request.get("action")
-                        if action == "stat":
-                            self._stat(sock, request)
-                        elif action == "list":
-                            self._list(sock, request)
-                        elif action == "hash":
-                            self._hash(sock, request)
-                        elif action == "read":
-                            self._read(sock, request)
-                        elif action == "upload_prepare":
-                            self._upload_prepare(sock, request)
-                        elif action == "upload_hashes":
-                            self._upload_hashes(sock, request)
-                        elif action == "upload_worker":
-                            self._upload_worker(sock, request)
-                            return
-                        else:
-                            send_message(sock, {"ok": False, "error": f"unknown action: {action}"})
-            except (OSError, ProtocolError):
+                        try:
+                            if action == "stat":
+                                self._stat(sock, request)
+                            elif action == "list":
+                                self._list(sock, request)
+                            elif action == "hash":
+                                self._hash(sock, request)
+                            elif action == "read":
+                                self._read(sock, request)
+                            elif action == "upload_prepare":
+                                self._upload_prepare(sock, request)
+                            elif action == "upload_hashes":
+                                self._upload_hashes(sock, request)
+                            elif action == "upload_worker":
+                                self._upload_worker(sock, request)
+                                return
+                            else:
+                                send_message(sock, {"ok": False, "error": f"unknown action: {action}"})
+                        except (OSError, ProtocolError, EOFError):
+                            raise
+                        except Exception as exc:
+                            send_message(sock, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            except (OSError, ProtocolError, EOFError):
                 return
 
     def _stat(self, sock: socket.socket, request: dict) -> None:
-        path = Path(request["path"]).expanduser()
+        path = self.resolve(request.get("path"))
         if not path.exists():
             send_message(sock, {"ok": False, "error": f"path not found: {path}"})
             return
@@ -111,7 +162,7 @@ class Server:
         )
 
     def _list(self, sock: socket.socket, request: dict) -> None:
-        path = Path(request.get("path") or ".").expanduser()
+        path = self.resolve(request.get("path"))
         if not path.exists() or not path.is_dir():
             send_message(sock, {"ok": False, "error": f"directory not found: {path}"})
             return
@@ -130,27 +181,35 @@ class Server:
         send_message(sock, {"ok": True, "entries": entries})
 
     def _hash(self, sock: socket.socket, request: dict) -> None:
-        path = Path(request["path"]).expanduser()
+        path = self.resolve(request.get("path"))
         if not path.is_file():
             send_message(sock, {"ok": False, "error": f"file not found: {path}"})
             return
+        file_size = path.stat().st_size
+        offset = max(int(request.get("offset") or 0), 0)
+        length = request.get("length")
+        length = file_size - offset if length is None else int(length)
+        length = max(min(length, file_size - offset), 0)
         fd = os.open(path, os.O_RDONLY)
         try:
-            offset = int(request.get("offset") or 0)
-            length = request.get("length")
-            if length is None:
-                length = path.stat().st_size - offset
-            send_message(sock, {"ok": True, "sha256": sha256_fd(fd, offset, int(length)), "length": int(length)})
+            send_message(sock, {"ok": True, "sha256": sha256_fd(fd, offset, length), "length": length})
         finally:
             os.close(fd)
 
     def _read(self, sock: socket.socket, request: dict) -> None:
-        path = Path(request["path"]).expanduser()
+        path = self.resolve(request.get("path"))
         if not path.is_file():
             send_message(sock, {"ok": False, "error": f"file not found: {path}"})
             return
+        file_size = path.stat().st_size
         offset = int(request["offset"])
         length = int(request["length"])
+        if offset < 0 or length < 0 or offset + length > file_size:
+            send_message(
+                sock,
+                {"ok": False, "error": f"range out of bounds: offset={offset} length={length} size={file_size}"},
+            )
+            return
         fd = os.open(path, os.O_RDONLY)
         try:
             send_message(sock, {"ok": True, "length": length})
@@ -159,7 +218,7 @@ class Server:
             os.close(fd)
 
     def _session_target(self, target: str) -> Path:
-        return Path(target).expanduser()
+        return self.resolve(target)
 
     def _collect_hash_ranges(self, file_size: int, block_size: int, existing_size: int) -> list[dict[str, int]]:
         ranges = []
@@ -198,6 +257,12 @@ class Server:
         file_size = int(request["file_size"])
         workers = int(request["workers"])
         block_size = int(request["block_size"])
+        if file_size < 0:
+            raise ServerError(f"invalid file size: {file_size}")
+        if workers < 1:
+            raise ServerError(f"invalid worker count: {workers}")
+        if block_size < 1:
+            raise ServerError(f"invalid block size: {block_size}")
         target.parent.mkdir(parents=True, exist_ok=True)
         existing_size = target.stat().st_size if target.exists() else 0
         if existing_size > file_size:
@@ -241,8 +306,9 @@ class Server:
         session = self._get_session(request["session"])
         worker_id = int(request["worker_id"])
         if worker_id < 0 or worker_id >= session.state.meta.worker_count:
-            raise ProtocolError(f"invalid worker id: {worker_id}")
+            raise ServerError(f"invalid worker id: {worker_id}")
         while True:
+            session.touch()
             task = session.state.assign(worker_id)
             if task is None:
                 send_message(sock, {"ok": True, "cmd": "done"})
@@ -270,8 +336,10 @@ class Server:
             session.state.complete(worker_id)
             send_message(sock, {"ok": True, **session.summary()})
         if session.state.is_complete():
-            session.state.close(remove_meta=True)
-            self._drop_session(session.session_id)
+            with self.sessions_lock:
+                owned = self.sessions.pop(session.session_id, None)
+            if owned is not None:
+                owned.state.close(remove_meta=True)
 
     def _store_session(self, session_id: str, state: TransferState) -> None:
         with self.sessions_lock:
@@ -284,14 +352,14 @@ class Server:
         with self.sessions_lock:
             session = self.sessions.get(session_id)
         if session is None:
-            raise ProtocolError(f"unknown upload session: {session_id}")
+            raise ServerError(f"unknown upload session: {session_id}")
         return session
 
     def _get_pending_upload(self, session_id: str) -> PendingUpload:
         with self.sessions_lock:
             pending = self.pending_uploads.get(session_id)
         if pending is None:
-            raise ProtocolError(f"unknown pending upload session: {session_id}")
+            raise ServerError(f"unknown pending upload session: {session_id}")
         return pending
 
     def _drop_session(self, session_id: str) -> None:
@@ -303,5 +371,5 @@ class Server:
             self.pending_uploads.pop(session_id, None)
 
 
-def serve(host: str, port: int, token: str, use_tls: bool) -> None:
-    Server(host, port, token, use_tls).serve_forever()
+def serve(host: str, port: int, token: str, use_tls: bool, root: Path | None = None) -> None:
+    Server(host, port, token, use_tls, root=root).serve_forever()

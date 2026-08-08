@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -7,6 +8,9 @@ import uuid
 from .client import ClientConfig, client_get, client_put, remote_hash, remote_list
 from .config import append_operation_log, load_host_entries, save_host_entry
 from .transfer import human_size
+
+OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+MAX_OPERATIONS = 200
 
 
 def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
@@ -24,14 +28,28 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
             current = operations.setdefault(op_id, {})
             current.update(payload)
             current["updated_at"] = time.time()
+            while len(operations) > MAX_OPERATIONS:
+                oldest = next(iter(operations))
+                if oldest == op_id:
+                    break
+                operations.pop(oldest, None)
+
+    def operation_field(op_id: str, key: str, default=None):
+        with operations_lock:
+            return operations.get(op_id, {}).get(key, default)
 
     def start_operation(form) -> str:
         op_id = uuid.uuid4().hex
+        try:
+            port_value = int(form["port"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("port must be an integer") from exc
         config = ClientConfig(
             host=form["host"].strip(),
-            port=int(form["port"]),
+            port=port_value,
             token=form["token"].strip(),
             use_tls=not bool(form.get("not_safe")),
+            fingerprint=(form.get("fingerprint") or "").strip() or None,
         )
         mode = form["mode"]
         source = form.get("source", "").strip()
@@ -41,6 +59,10 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
         length = int(length) if length else None
         workers = int(form.get("workers") or 4)
         block_size = int(form.get("block_size") or 4 * 1024 * 1024)
+        if workers < 1:
+            raise ValueError("workers must be positive")
+        if block_size < 1:
+            raise ValueError("block size must be positive")
         update_operation(
             op_id,
             {
@@ -101,11 +123,11 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
                         "source": source,
                         "target": target,
                         "success": True,
-                        "started_at": operations[op_id]["started_at"],
+                        "started_at": operation_field(op_id, "started_at"),
                         "finished_at": time.time(),
                     }
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 update_operation(op_id, {"status": "error", "finished_at": time.time(), "message": str(exc)})
                 append_operation_log(
                     {
@@ -117,7 +139,7 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
                         "target": target,
                         "success": False,
                         "error": str(exc),
-                        "started_at": operations[op_id]["started_at"],
+                        "started_at": operation_field(op_id, "started_at"),
                         "finished_at": time.time(),
                     }
                 )
@@ -128,7 +150,7 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
     @app.route("/")
     def index():
         with operations_lock:
-            ops = list(reversed(list(operations.values())))
+            ops = [dict(item) for item in reversed(list(operations.values()))]
         return render_template_string(
             TEMPLATE,
             hosts=load_host_entries(),
@@ -139,27 +161,39 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
 
     @app.post("/hosts")
     def add_host():
+        try:
+            port_value = int(request.form["port"])
+        except (KeyError, ValueError):
+            return "port must be an integer", 400
         save_host_entry(
-            request.form["host"],
-            int(request.form["port"]),
-            request.form["token"],
+            request.form["host"].strip(),
+            port_value,
+            request.form["token"].strip(),
             request.form.get("note", ""),
         )
         return redirect(url_for("index"))
 
     @app.post("/ops")
     def create_operation():
-        op_id = start_operation(request.form)
+        try:
+            op_id = start_operation(request.form)
+        except (KeyError, ValueError) as exc:
+            return f"invalid request: {exc}", 400
         return redirect(url_for("view_operation", op_id=op_id))
 
     @app.get("/ops/<op_id>")
     def view_operation(op_id: str):
+        if not OP_ID_RE.match(op_id):
+            return "invalid operation id", 404
         return render_template_string(OP_TEMPLATE, op_id=op_id)
 
     @app.get("/api/ops/<op_id>")
     def operation_json(op_id: str):
+        if not OP_ID_RE.match(op_id):
+            return jsonify({"ok": False, "error": "invalid operation id"}), 404
         with operations_lock:
             payload = operations.get(op_id)
+            payload = dict(payload) if payload is not None else None
         if payload is None:
             return jsonify({"ok": False, "error": "operation not found"}), 404
         return jsonify({"ok": True, "operation": payload})
@@ -186,6 +220,10 @@ TEMPLATE = """
     table { width: 100%; border-collapse: collapse; }
     td, th { text-align: left; padding: 6px; border-bottom: 1px solid rgba(29,36,48,0.08); }
     a { color: var(--accent); text-decoration: none; }
+    tr.host-row { cursor: pointer; }
+    tr.host-row:hover { background: rgba(19,111,99,0.08); }
+    tr.host-row.selected { background: rgba(19,111,99,0.16); }
+    .hint { font-size: 0.85rem; color: rgba(29,36,48,0.65); margin: 8px 0 0; }
   </style>
 </head>
 <body>
@@ -204,9 +242,16 @@ TEMPLATE = """
         <table>
           <tr><th>Host</th><th>Port</th><th>Note</th></tr>
           {% for host in hosts %}
-          <tr><td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td></tr>
+          <tr class="host-row"
+              data-host="{{ host.host }}"
+              data-port="{{ host.port }}"
+              data-token="{{ host.token }}"
+              title="Click to fill the operation form">
+            <td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td>
+          </tr>
           {% endfor %}
         </table>
+        <p class="hint">Click a row to fill host, port and token into the operation form.</p>
       </section>
       <section class="card">
         <h2>Operation</h2>
@@ -218,15 +263,16 @@ TEMPLATE = """
             <option value="list">list</option>
             <option value="hash">hash</option>
           </select>
-          <label>Host</label><input name="host" value="127.0.0.1" required>
-          <label>Port</label><input name="port" value="14605" required>
-          <label>Token</label><input name="token" required>
+          <label>Host</label><input id="op-host" name="host" value="127.0.0.1" required>
+          <label>Port</label><input id="op-port" name="port" value="14605" required>
+          <label>Token</label><input id="op-token" name="token" required>
           <label id="source-label">Remote Source Path</label><input id="source-input" name="source" placeholder="/srv/files/movie.mkv">
           <label id="target-label">Local Target Path</label><input id="target-input" name="target" placeholder="./movie.mkv">
           <label>Offset</label><input name="offset" value="0">
           <label>Length</label><input name="length">
           <label>Workers</label><input name="workers" value="4">
           <label>Block Size</label><input name="block_size" value="4194304">
+          <label>TLS Fingerprint (optional, sha256)</label><input name="fingerprint" placeholder="pinned automatically on first use">
           <label><input type="checkbox" name="not_safe" value="1" style="width:auto"> not-safe</label>
           <p id="mode-help" style="margin: 10px 0 0; font-size: 0.9rem; color: rgba(29,36,48,0.72);">For `get`, source is read from the remote server and target is written locally.</p>
           <button type="submit">Start</button>
@@ -287,6 +333,23 @@ TEMPLATE = """
 
     modeSelect.addEventListener('change', updateModeHelp);
     updateModeHelp();
+
+    const hostRows = document.querySelectorAll('tr.host-row');
+    const opHost = document.getElementById('op-host');
+    const opPort = document.getElementById('op-port');
+    const opToken = document.getElementById('op-token');
+
+    hostRows.forEach((row) => {
+      row.addEventListener('click', () => {
+        hostRows.forEach((other) => other.classList.remove('selected'));
+        row.classList.add('selected');
+        opHost.value = row.dataset.host || '';
+        opPort.value = row.dataset.port || '';
+        opToken.value = row.dataset.token || '';
+        opHost.focus({ preventScroll: true });
+        opHost.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
   </script>
 </body>
 </html>

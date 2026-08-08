@@ -2,21 +2,55 @@
 
 `filetrans` provides the `ft` command for resumable file transfer over plain TCP or TLS.
 
-- `ft` with the default `-a 0.0.0.0` runs as a server.
+- `ft` with the default `-a 0.0.0.0` runs as a server; `ft -s -a 127.0.0.1` binds a server to any address.
 - `ft -a HOST` acts as a client and supports `get`, `put`, `hash`, and `list`.
-- `ft web` starts an optional Flask-based web UI if `flask` is installed.
+- `ft web` starts an optional Flask-based web UI if `flask` is installed (`pip install filetrans[web]`).
 
 Key behaviors:
 
-- No required third-party dependencies.
-- Optional TLS by default, disabled with `-n`.
+- No required third-party dependencies, Python 3.10+.
+- Optional TLS by default, disabled with `-n`. The server certificate is generated locally on
+  first use (never shipped with the package) and clients pin its fingerprint.
 - Block-based parallel transfer with resumable `.ft.meta` files.
-- Token-based authentication with automatic token creation in `~/.ft/token.txt`.
+- Token-based authentication. The server generates a random token on first run and stores it
+  in `~/.ft/token.txt` (mode `0600`); later starts reuse it and print it at startup.
+- `--root DIR` confines all server file access to `DIR`. Without it the server exposes the
+  whole filesystem to anyone holding the token, so it is strongly recommended.
 
-Examples:
+## Token management
 
 ```bash
-ft
+ft --root /srv/files            # first run creates ~/.ft/token.txt and prints the token
+ft --root /srv/files -r         # rotate: new random token, old one kept in ~/.ft/token.old.txt
+ft -a 10.0.0.2 -k TOKEN -m list # clients may pass a token explicitly with -k
+```
+
+## TLS and certificate pinning
+
+The server creates a self-signed certificate in `~/.ft/tls-cert.pem` / `tls-key.pem` (key mode
+`0600`) the first time it runs with TLS enabled, using the `cryptography` package if present or
+the `openssl` command line tool otherwise. Certificates left over from older releases (which
+shipped a hard-coded key) are detected and regenerated automatically.
+
+Since the certificate is self-signed, clients pin it on first contact and store the fingerprint
+in `~/.ft/known-hosts.tsv`. If the fingerprint later changes, the transfer aborts with a
+mismatch error instead of silently trusting a possible man-in-the-middle.
+
+```bash
+ft --show-fingerprint                  # print the local server certificate fingerprint
+ft -a 10.0.0.2 -m list -t /srv/files   # first run pins the fingerprint and reports it
+ft -a 10.0.0.2 --fingerprint AB:CD:... -m list -t /srv/files   # verify explicitly
+ft -a 10.0.0.2 --no-tofu -m list -t /srv/files                 # refuse unpinned servers
+```
+
+If a server certificate is regenerated on purpose, delete its line from
+`~/.ft/known-hosts.tsv` and connect again.
+
+## Examples
+
+```bash
+ft --root /srv/files
+ft -s -a 127.0.0.1 --root /srv/files
 ft -a 10.0.0.2 -m list -t /srv/files
 ft -a 10.0.0.2 -m get -f /srv/files/movie.mkv -t ./movie.mkv
 ft -a 10.0.0.2 -m put -f ./movie.mkv -t /srv/uploads/movie.mkv
@@ -25,3 +59,14 @@ ft -x ./movie.mkv.ft.meta
 ft web
 ```
 
+In the web UI, saved hosts are listed on the left; clicking a row fills host, port and
+token into the operation form. An optional TLS fingerprint field lets you verify the peer
+explicitly instead of relying on trust on first use.
+
+## Security note
+
+TLS uses a locally generated self-signed certificate with fingerprint pinning, which protects
+against passive eavesdropping and against man-in-the-middle attacks after the first (trusted)
+connection. Verify the fingerprint out of band with `ft --show-fingerprint` when pinning for
+the first time over an untrusted network. Always run the server with `--root` so a leaked token
+cannot be used to read or write arbitrary files.

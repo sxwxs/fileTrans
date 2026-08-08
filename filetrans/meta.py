@@ -41,6 +41,10 @@ class MetaInfo:
 
     @classmethod
     def create(cls, path: Path, worker_count: int, block_size: int, file_size: int) -> "MetaInfo":
+        if worker_count < 1:
+            raise ValueError(f"worker count must be positive: {worker_count}")
+        if block_size < 1:
+            raise ValueError(f"block size must be positive: {block_size}")
         block_count = math.ceil(file_size / block_size) if file_size else 0
         return cls(
             path=path,
@@ -63,6 +67,9 @@ class MetaInfo:
         if magic != MAGIC:
             raise ValueError(f"unsupported meta magic: {magic!r}")
         offset = HEADER_STRUCT.size
+        expected = offset + worker_count * WORKER_STRUCT.size + block_count
+        if len(data) < expected:
+            raise ValueError(f"truncated meta file: {path}")
         worker_offsets: list[int] = []
         worker_lengths: list[int] = []
         for _ in range(worker_count):

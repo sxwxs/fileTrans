@@ -26,7 +26,7 @@ def human_size(value: float) -> str:
         if current < 1024 or unit == units[-1]:
             return f"{current:.1f}{unit}"
         current /= 1024
-    return f"{current:.1f}TiB"
+    return f"{current:.1f}TiB"  # pragma: no cover - unreachable guard
 
 
 @dataclass
@@ -70,6 +70,10 @@ class TransferState:
     ) -> "TransferState":
         target = target.expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
+        if worker_count < 1:
+            raise ValueError(f"worker count must be positive: {worker_count}")
+        if block_size < 1:
+            raise ValueError(f"block size must be positive: {block_size}")
         meta_path = meta_path_for(target)
         if meta_path.exists():
             meta = MetaInfo.load(meta_path)
@@ -176,7 +180,9 @@ class TransferState:
 
     def advance(self, worker_id: int, size: int) -> None:
         with self.lock:
-            task = self.worker_tasks[worker_id]
+            task = self.worker_tasks.get(worker_id)
+            if task is None:
+                return
             task.resume_from += size
             self.meta.worker_lengths[worker_id] = task.resume_from
             self.resume_map[task.block_index] = task.resume_from
@@ -185,7 +191,9 @@ class TransferState:
 
     def complete(self, worker_id: int) -> None:
         with self.lock:
-            task = self.worker_tasks.pop(worker_id)
+            task = self.worker_tasks.pop(worker_id, None)
+            if task is None:
+                return
             self.meta.statuses[task.block_index] = STATUS_DONE
             self.meta.worker_offsets[worker_id] = 0
             self.meta.worker_lengths[worker_id] = 0
@@ -222,20 +230,21 @@ class TransferState:
             }
 
     def flush(self) -> None:
-        if self._closed:
-            return
         with self.lock:
+            if self._closed:
+                return
             self.meta.write()
 
     def close(self, remove_meta: bool = False) -> None:
-        if self._closed:
-            if remove_meta:
-                self.meta.path.unlink(missing_ok=True)
-            return
-        self.stop_flusher.set()
-        self.flush()
-        os.close(self.file_fd)
-        self._closed = True
+        with self.lock:
+            already_closed = self._closed
+            if not already_closed:
+                self._closed = True
+                self.stop_flusher.set()
+                try:
+                    self.meta.write()
+                finally:
+                    os.close(self.file_fd)
         if remove_meta:
             self.meta.path.unlink(missing_ok=True)
 

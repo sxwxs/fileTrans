@@ -1,33 +1,72 @@
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import time
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".ft"
 TOKEN_FILE = CONFIG_DIR / "token.txt"
+TOKEN_BACKUP_FILE = CONFIG_DIR / "token.old.txt"
 HOSTS_FILE = CONFIG_DIR / "hosts.tsv"
-OPLOG_FILE = CONFIG_DIR / "operaton.jl"
+KNOWN_HOSTS_FILE = CONFIG_DIR / "known-hosts.tsv"
+OPLOG_FILE = CONFIG_DIR / "operation.jl"
 TLS_CERT_FILE = CONFIG_DIR / "tls-cert.pem"
 TLS_KEY_FILE = CONFIG_DIR / "tls-key.pem"
+
+TOKEN_BYTES = 24
 
 
 def ensure_config_dir() -> Path:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        CONFIG_DIR.chmod(0o700)
+    except OSError:
+        pass
     return CONFIG_DIR
 
 
+def _write_private(path: Path, content: str) -> None:
+    ensure_config_dir()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def read_token() -> str | None:
+    """Return the stored server token, or None when it has never been created."""
+    if not TOKEN_FILE.exists():
+        return None
+    token = TOKEN_FILE.read_text(encoding="utf-8").strip()
+    return token or None
+
+
 def load_or_create_token(explicit: str | None = None) -> str:
+    """Return the explicit token, the stored one, or generate and persist a new one."""
     if explicit:
         return explicit
     ensure_config_dir()
-    if TOKEN_FILE.exists():
-        token = TOKEN_FILE.read_text(encoding="utf-8").strip()
-        if token:
-            return token
-    token = secrets.token_urlsafe(24)
-    TOKEN_FILE.write_text(f"{token}\n", encoding="utf-8")
+    token = read_token()
+    if token:
+        return token
+    return rotate_token()
+
+
+def rotate_token() -> str:
+    """Generate a fresh random token, keeping the previous one as a backup."""
+    ensure_config_dir()
+    previous = read_token()
+    if previous:
+        _write_private(TOKEN_BACKUP_FILE, f"{previous}\n")
+    token = secrets.token_urlsafe(TOKEN_BYTES)
+    _write_private(TOKEN_FILE, f"{token}\n")
     return token
 
 
@@ -46,9 +85,9 @@ def save_host_entry(host: str, port: int, token: str, note: str) -> None:
     if HOSTS_FILE.exists():
         rows = [line.rstrip("\n") for line in HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
     entry = "\t".join([host, str(port), token, note.replace("\t", " ").strip()])
-    if entry not in rows:
-        rows.append(entry)
-    HOSTS_FILE.write_text("\n".join(rows) + ("\n" if rows else ""), encoding="utf-8")
+    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+    rows.append(entry)
+    _write_private(HOSTS_FILE, "\n".join(rows) + ("\n" if rows else ""))
 
 
 def load_host_entries() -> list[dict[str, str]]:
@@ -63,3 +102,43 @@ def load_host_entries() -> list[dict[str, str]]:
         entries.append({"host": host, "port": port, "token": token, "note": note})
     return entries
 
+
+def load_known_hosts() -> dict[str, str]:
+    """Map of "host:port" to the pinned TLS certificate fingerprint."""
+    if not KNOWN_HOSTS_FILE.exists():
+        return {}
+    known: dict[str, str] = {}
+    for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        host, port, fingerprint = parts[0], parts[1], parts[2]
+        known[f"{host}:{port}"] = fingerprint.strip().lower()
+    return known
+
+
+def known_host_fingerprint(host: str, port: int) -> str | None:
+    return load_known_hosts().get(f"{host}:{port}")
+
+
+def save_known_host(host: str, port: int, fingerprint: str) -> None:
+    ensure_config_dir()
+    rows = []
+    if KNOWN_HOSTS_FILE.exists():
+        rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+    rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
+    _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
+
+
+def forget_known_host(host: str, port: int) -> bool:
+    if not KNOWN_HOSTS_FILE.exists():
+        return False
+    rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    kept = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+    if len(kept) == len(rows):
+        return False
+    _write_private(KNOWN_HOSTS_FILE, "\n".join(kept) + ("\n" if kept else ""))
+    return True

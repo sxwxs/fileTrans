@@ -1,19 +1,27 @@
 from __future__ import annotations
 
+import hmac
 import os
 import socket
+import ssl
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .protocol import recv_into_fd, recv_message, send_file_range, send_message
-from .tls import create_client_context
+from .config import known_host_fingerprint, save_known_host
+from .protocol import recv_into_fd, recv_message, send_file_range, send_message, sha256_fd
+from .tls import create_client_context, fingerprint_from_der, format_fingerprint, normalize_fingerprint
 from .transfer import ProgressReporter, TransferState
 
 
 class ClientError(RuntimeError):
     """Raised when a remote operation fails."""
+
+
+class FingerprintMismatch(ClientError):
+    """Raised when the server certificate does not match the pinned fingerprint."""
 
 
 @dataclass
@@ -22,12 +30,53 @@ class ClientConfig:
     port: int
     token: str
     use_tls: bool
+    fingerprint: str | None = None
+    trust_on_first_use: bool = True
+
+
+def _verify_fingerprint(config: ClientConfig, sock: ssl.SSLSocket) -> None:
+    der = sock.getpeercert(binary_form=True)
+    if not der:
+        raise ClientError("server did not present a TLS certificate")
+    actual = fingerprint_from_der(der)
+    expected = normalize_fingerprint(config.fingerprint) if config.fingerprint else None
+    if expected is None:
+        expected = known_host_fingerprint(config.host, config.port)
+    if expected is None:
+        if not config.trust_on_first_use:
+            raise ClientError(
+                f"unknown server certificate {format_fingerprint(actual)}; "
+                f"pin it with --fingerprint or allow trust on first use"
+            )
+        save_known_host(config.host, config.port, actual)
+        print(
+            f"pinned new server certificate for {config.host}:{config.port}: {format_fingerprint(actual)}",
+            file=sys.stderr,
+        )
+        return
+    if not _constant_time_equal(actual, expected):
+        raise FingerprintMismatch(
+            f"TLS certificate mismatch for {config.host}:{config.port}\n"
+            f"  expected {format_fingerprint(expected)}\n"
+            f"  received {format_fingerprint(actual)}\n"
+            f"Someone may be intercepting the connection. If the server certificate was "
+            f"regenerated on purpose, remove the entry from ~/.ft/known-hosts.tsv and retry."
+        )
+
+
+def _constant_time_equal(left: str, right: str) -> bool:
+    return hmac.compare_digest(left, right)
 
 
 def _connect(config: ClientConfig) -> socket.socket:
     raw = socket.create_connection((config.host, config.port))
     if config.use_tls:
-        raw = create_client_context().wrap_socket(raw, server_hostname=config.host)
+        try:
+            raw = create_client_context().wrap_socket(raw, server_hostname=config.host)
+            _verify_fingerprint(config, raw)
+        except BaseException:
+            raw.close()
+            raise
     send_message(raw, {"action": "auth", "token": config.token})
     response = recv_message(raw)
     if not response.get("ok"):
@@ -110,8 +159,13 @@ def client_get(
     info = remote_stat(config, remote_path)
     if info.get("is_dir"):
         raise ClientError(f"remote path is a directory: {remote_path}")
-    target = Path(local_target) if local_target else Path(remote_path).name
-    target = Path(target)
+    if workers < 1:
+        raise ClientError(f"worker count must be positive: {workers}")
+    if block_size < 1:
+        raise ClientError(f"block size must be positive: {block_size}")
+    target = Path(local_target).expanduser() if local_target else Path(Path(remote_path).name)
+    if target.is_dir():
+        target = target / Path(remote_path).name
     with RemoteHasher(config, remote_path) as hasher:
         state = TransferState.prepare(target, info["size"], workers, block_size, remote_hash=hasher.digest)
     if state.is_complete():
@@ -191,6 +245,10 @@ def client_put(
     source = Path(local_source).expanduser()
     if not source.is_file():
         raise ClientError(f"local file not found: {source}")
+    if workers < 1:
+        raise ClientError(f"worker count must be positive: {workers}")
+    if block_size < 1:
+        raise ClientError(f"block size must be positive: {block_size}")
     target = remote_target or source.name
     file_size = source.stat().st_size
     with _connect(config) as sock:
@@ -209,8 +267,6 @@ def client_put(
             hashes = []
             fd = os.open(source, os.O_RDONLY)
             try:
-                from .protocol import sha256_fd
-
                 for item in response["need_hashes"]:
                     hashes.append({"offset": item["offset"], "length": item["length"], "sha256": sha256_fd(fd, item["offset"], item["length"])})
             finally:

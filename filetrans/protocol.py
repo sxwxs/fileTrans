@@ -5,10 +5,10 @@ import json
 import os
 import socket
 import struct
-from pathlib import Path
 
 LENGTH_STRUCT = struct.Struct(">Q")
 CHUNK_SIZE = 1024 * 1024
+MAX_MESSAGE_SIZE = 16 * 1024 * 1024
 
 
 class ProtocolError(RuntimeError):
@@ -35,6 +35,8 @@ def send_message(sock: socket.socket, payload: dict) -> None:
 
 def recv_message(sock: socket.socket) -> dict:
     size = LENGTH_STRUCT.unpack(_read_exact(sock, LENGTH_STRUCT.size))[0]
+    if size > MAX_MESSAGE_SIZE:
+        raise ProtocolError(f"message too large: {size} bytes")
     data = _read_exact(sock, size)
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -43,21 +45,6 @@ def recv_message(sock: socket.socket) -> dict:
     if not isinstance(payload, dict):
         raise ProtocolError("payload must be a json object")
     return payload
-
-
-def sha256_file(path: Path, offset: int = 0, length: int | None = None) -> str:
-    hasher = hashlib.sha256()
-    file_size = path.stat().st_size
-    remaining = file_size - offset if length is None else length
-    with path.open("rb") as handle:
-        handle.seek(offset)
-        while remaining > 0:
-            chunk = handle.read(min(CHUNK_SIZE, remaining))
-            if not chunk:
-                break
-            hasher.update(chunk)
-            remaining -= len(chunk)
-    return hasher.hexdigest()
 
 
 def sha256_fd(fd: int, offset: int = 0, length: int | None = None) -> str:
