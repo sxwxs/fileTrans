@@ -6,6 +6,7 @@ import os
 import secrets
 import stat
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -13,6 +14,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX platforms
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX platforms
+    msvcrt = None  # type: ignore[assignment]
 
 CONFIG_DIR = Path.home() / ".ft"
 TOKEN_FILE = CONFIG_DIR / "token.txt"
@@ -25,25 +31,67 @@ TLS_KEY_FILE = CONFIG_DIR / "tls-key.pem"
 
 TOKEN_BYTES = 24
 LOCK_FILE = CONFIG_DIR / "config.lock"
+LOCK_TIMEOUT = 30.0
+
+# Threads of one process share the config files just as separate processes do, and on a
+# platform where no interprocess lock is available this is still the guarantee that holds.
+_thread_lock = threading.RLock()
+
+
+def _lock_file_exclusive(fd: int) -> bool:
+    """Take an exclusive interprocess lock on `fd`; False when the platform has none."""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return True
+    if msvcrt is not None:  # pragma: no cover - Windows only
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+    return False  # pragma: no cover - no interprocess locking available
+
+
+def _unlock_file(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    elif msvcrt is not None:  # pragma: no cover - Windows only
+        with contextlib.suppress(OSError):
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+def interprocess_locking_available() -> bool:
+    """True when config updates are serialized across processes, not only threads."""
+    return fcntl is not None or msvcrt is not None
 
 
 @contextlib.contextmanager
 def config_lock():
-    """Serialize read-modify-write cycles on the config files across processes.
+    """Serialize read-modify-write cycles on the config files.
 
-    Not reentrant: helpers that already run under the lock must call the `_locked`
-    variants instead of the public functions.
+    Not reentrant across the file lock: helpers that already run under the lock must call
+    the `_locked` variants instead of the public functions.
+
+    `pin_known_host()` depends on this being a real mutual exclusion, so the lock is not
+    silently skipped when `fcntl` is missing: threads are always serialized by
+    `_thread_lock`, and processes by `flock` or, on Windows, `msvcrt.locking`. If neither
+    exists, `interprocess_locking_available()` reports it and trust on first use refuses
+    to pin rather than pretending the compare-and-set was atomic.
     """
     ensure_config_dir()
-    if fcntl is None:  # pragma: no cover - non-POSIX platforms
-        yield
-        return
-    fd = os.open(CONFIG_DIR / LOCK_FILE.name, os.O_WRONLY | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)
+    with _thread_lock:
+        fd = os.open(CONFIG_DIR / LOCK_FILE.name, os.O_RDWR | os.O_CREAT, 0o600)
+        locked = False
+        try:
+            locked = _lock_file_exclusive(fd)
+            yield
+        finally:
+            if locked:
+                _unlock_file(fd)
+            os.close(fd)
 
 
 def ensure_config_dir() -> Path:
@@ -216,6 +264,12 @@ def pin_known_host(host: str, port: int, fingerprint: str) -> str:
     returned, so the caller can notice that it is talking to a different certificate
     than the one now trusted instead of both sides overwriting each other.
     """
+    if not interprocess_locking_available():  # pragma: no cover - no such platform in CI
+        raise RuntimeError(
+            "cannot pin a certificate safely: this platform provides no interprocess "
+            "file locking, so the first-use compare-and-set cannot be made atomic; "
+            "pin the fingerprint explicitly with --fingerprint instead"
+        )
     with config_lock():
         existing = load_known_hosts().get(f"{host}:{port}")
         if existing:

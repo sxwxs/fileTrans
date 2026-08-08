@@ -45,30 +45,44 @@ class UploadSession:
         self.state = state
         self.touched_at = time.time()
         self.active_workers = 0
+        self.active_worker_ids: set[int] = set()
         self.lock = threading.Lock()
 
     def touch(self) -> None:
         self.touched_at = time.time()
 
-    def attach(self) -> None:
-        """Mark the session busy. Callers must hold Server.sessions_lock."""
+    def attach(self, worker_id: int | None = None) -> None:
+        """Mark the session busy. Callers must hold Server.sessions_lock.
+
+        A worker id may only be claimed by one live connection at a time: assign() hands
+        the same mutable task to every caller using the same id, so two connections would
+        write the same range and one could complete the block — closing the session and
+        its descriptor — while the other is still inside recv_into_fd(). Reconnecting with
+        the same id after a detach stays allowed, which is what a retry does.
+        """
         with self.lock:
+            if worker_id is not None:
+                if worker_id in self.active_worker_ids:
+                    raise ServerError(f"worker {worker_id} is already active on this session")
+                self.active_worker_ids.add(worker_id)
             self.active_workers += 1
             self.touched_at = time.time()
 
-    def detach(self) -> None:
+    def detach(self, worker_id: int | None = None) -> None:
         with self.lock:
+            if worker_id is not None:
+                self.active_worker_ids.discard(worker_id)
             self.active_workers -= 1
             self.touched_at = time.time()
 
     @contextlib.contextmanager
-    def worker_active(self):
+    def worker_active(self, worker_id: int | None = None):
         """Mark the session busy so the sweeper cannot close the file descriptor in use."""
-        self.attach()
+        self.attach(worker_id)
         try:
             yield
         finally:
-            self.detach()
+            self.detach(worker_id)
 
     def is_idle(self, cutoff: float) -> bool:
         with self.lock:
@@ -385,7 +399,7 @@ class Server:
         send_message(sock, {"ok": True, "session": session_id, **self.sessions[session_id].summary()})
 
     @contextlib.contextmanager
-    def _attach_worker(self, session_id: str):
+    def _attach_worker(self, session_id: str, worker_id: int | None = None):
         """Look the session up and mark it busy atomically with respect to _sweep_once().
 
         Doing this in two steps would leave a window where the sweeper can classify the
@@ -397,11 +411,15 @@ class Server:
             session = self.sessions.get(session_id)
             if session is None:
                 raise ServerError(f"unknown upload session: {session_id}")
-            session.attach()
+            if worker_id is not None and not 0 <= worker_id < session.state.meta.worker_count:
+                raise ServerError(f"invalid worker id: {worker_id}")
+            # Claiming the id happens under sessions_lock too, so two connections racing
+            # with the same id cannot both get past it.
+            session.attach(worker_id)
         try:
             yield session
         finally:
-            session.detach()
+            session.detach(worker_id)
 
     def _upload_status(self, sock: socket.socket, request: dict) -> None:
         """Report whether a session still has unwritten blocks.
@@ -433,21 +451,19 @@ class Server:
 
     def _upload_worker(self, sock: socket.socket, request: dict) -> None:
         session_id = request["session"]
+        worker_id = int(request["worker_id"])
         try:
-            attach = self._attach_worker(session_id)
+            attach = self._attach_worker(session_id, worker_id)
             session = attach.__enter__()
         except ServerError:
             with self.sessions_lock:
-                finished = session_id in self.completed_sessions
+                finished = session_id in self.completed_sessions and session_id not in self.sessions
             if not finished:
                 raise
             # The upload finished while this worker was still connecting.
             send_message(sock, {"ok": True, "cmd": "done"})
             return
         try:
-            worker_id = int(request["worker_id"])
-            if worker_id < 0 or worker_id >= session.state.meta.worker_count:
-                raise ServerError(f"invalid worker id: {worker_id}")
             self._run_upload_worker(sock, session, worker_id)
         finally:
             attach.__exit__(None, None, None)

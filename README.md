@@ -42,7 +42,9 @@ in `~/.ft/known-hosts.tsv`. If the fingerprint later changes, the transfer abort
 mismatch error instead of silently trusting a possible man-in-the-middle. First-use pinning is a
 compare-and-set under a lock file: if two first connections race, the certificate pinned first
 wins and the other connection aborts with a mismatch rather than sending its token to a
-certificate that is not the trusted one.
+certificate that is not the trusted one. The lock serializes threads always and processes via
+`flock` (POSIX) or `msvcrt.locking` (Windows); on a platform offering neither, pinning is
+refused with a message pointing at `--fingerprint` rather than silently degrading.
 
 ```bash
 ft --show-fingerprint                  # print the local server certificate fingerprint

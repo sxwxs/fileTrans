@@ -59,7 +59,12 @@ def _verify_fingerprint(config: ClientConfig, sock: ssl.SSLSocket) -> None:
         # Compare-and-set: a concurrent first connection may have pinned a different
         # certificate in the meantime, and the loser must not send the token to a
         # certificate that is not the one now trusted.
-        winner = pin_known_host(config.host, config.port, actual)
+        try:
+            winner = pin_known_host(config.host, config.port, actual)
+        except RuntimeError as exc:
+            # Only reachable where no interprocess lock exists; pinning there would be a
+            # promise the config layer cannot keep.
+            raise ClientError(f"{exc}: {format_fingerprint(actual)}") from exc
         if not _constant_time_equal(actual, winner):
             raise FingerprintMismatch(
                 f"TLS certificate mismatch for {config.host}:{config.port}\n"

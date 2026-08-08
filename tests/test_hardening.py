@@ -492,5 +492,144 @@ class ClientParameterTests(unittest.TestCase):
             _check_transfer_parameters(4, 0)
 
 
+class DuplicateWorkerTests(unittest.TestCase):
+    """A worker id may be claimed by one live connection at a time.
+
+    assign() returns the same mutable task for a given id, so two connections would write
+    the same range and one could complete the block — closing the session and its file
+    descriptor — while the other is still receiving into it.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = Server("127.0.0.1", 0, "tok", use_tls=False, root=self.root)
+        with _PatchedSend() as sent:
+            self.server._upload_prepare(
+                _CollectingSocket(),
+                {
+                    "target": "upload.bin",
+                    "file_size": 4 * MIN_BLOCK_SIZE,
+                    "workers": 2,
+                    "block_size": MIN_BLOCK_SIZE,
+                },
+            )
+        self.session_id = sent.messages[0]["session"]
+
+    def tearDown(self) -> None:
+        for session in list(self.server.sessions.values()):
+            session.state.close(remove_meta=True)
+        self._tmp.cleanup()
+
+    def test_a_second_connection_with_the_same_worker_id_is_rejected(self) -> None:
+        with self.server._attach_worker(self.session_id, 0):
+            with self.assertRaises(ServerError):
+                with self.server._attach_worker(self.session_id, 0):
+                    pass
+            # A different id on the same session is still fine.
+            with self.server._attach_worker(self.session_id, 1):
+                pass
+
+    def test_the_id_can_be_reclaimed_after_detach(self) -> None:
+        with self.server._attach_worker(self.session_id, 0):
+            pass
+        with self.server._attach_worker(self.session_id, 0):
+            pass
+
+    def test_an_out_of_range_worker_id_is_rejected_at_attach(self) -> None:
+        for bad in (-1, 2):
+            with self.assertRaises(ServerError):
+                with self.server._attach_worker(self.session_id, bad):
+                    pass
+
+    def test_only_one_of_many_racing_connections_claims_an_id(self) -> None:
+        winners = []
+        barrier = threading.Barrier(8)
+        release = threading.Event()
+
+        def worker() -> None:
+            barrier.wait(timeout=10)
+            try:
+                with self.server._attach_worker(self.session_id, 0):
+                    winners.append(1)
+                    release.wait(timeout=5)
+            except ServerError:
+                pass
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for _ in range(200):
+            if len(winners) or not any(thread.is_alive() for thread in threads):
+                break
+            time.sleep(0.01)
+        self.assertEqual(len(winners), 1)
+        release.set()
+        for thread in threads:
+            thread.join(timeout=10)
+
+
+class ConfigLockTests(unittest.TestCase):
+    """The config lock is security-critical for pin_known_host()."""
+
+    def setUp(self) -> None:
+        from filetrans import config
+
+        self.config = config
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.KNOWN_HOSTS_FILE)
+        config.CONFIG_DIR = base
+        config.KNOWN_HOSTS_FILE = base / "known-hosts.tsv"
+
+    def tearDown(self) -> None:
+        self.config.CONFIG_DIR, self.config.KNOWN_HOSTS_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_locking_is_available_on_this_platform(self) -> None:
+        self.assertTrue(self.config.interprocess_locking_available())
+
+    def test_pinning_refuses_when_no_interprocess_lock_exists(self) -> None:
+        # Silently degrading to a no-op lock would keep the TOFU promise in the API while
+        # dropping it in fact, so the pin is refused instead.
+        saved = (self.config.fcntl, self.config.msvcrt)
+        self.config.fcntl = None
+        self.config.msvcrt = None
+        try:
+            self.assertFalse(self.config.interprocess_locking_available())
+            with self.assertRaises(RuntimeError):
+                self.config.pin_known_host("h", 1, "ab" * 32)
+        finally:
+            self.config.fcntl, self.config.msvcrt = saved
+
+    def test_threads_are_serialized_even_without_an_interprocess_lock(self) -> None:
+        # The thread lock is what still holds where fcntl and msvcrt are both missing.
+        config = self.config
+
+        overlaps = 0
+        inside = 0
+        state_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker() -> None:
+            nonlocal overlaps, inside
+            barrier.wait(timeout=10)
+            with config.config_lock():
+                with state_lock:
+                    inside += 1
+                    if inside > 1:
+                        overlaps += 1
+                time.sleep(0.005)
+                with state_lock:
+                    inside -= 1
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(overlaps, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
