@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from filetrans.client import ClientConfig, ClientError, client_get, client_put, remote_hash, remote_list
-from filetrans.server import Server, UploadSession
+from filetrans.server import Server, ServerError, UploadSession
 from filetrans.transfer import TransferState
 
 
@@ -135,7 +135,8 @@ class SessionSweeperTests(unittest.TestCase):
     def _session(self, name: str) -> UploadSession:
         state = TransferState.prepare(self.root / name, 4096, 1, 4096)
         session = UploadSession(name, state)
-        self.server.sessions[name] = session
+        with self.server.sessions_lock:
+            self.server.sessions[name] = session
         return session
 
     def test_idle_session_is_swept(self) -> None:
@@ -154,6 +155,55 @@ class SessionSweeperTests(unittest.TestCase):
             # The descriptor must still be usable by the in-flight recv_into_fd().
             os.pwrite(session.state.file_fd, b"x", 0)
         session.state.close(remove_meta=True)
+
+    def test_attach_is_atomic_with_respect_to_the_sweeper(self) -> None:
+        # Looking the session up and marking it busy must not be two steps: the sweeper
+        # could otherwise close the descriptor in between and the worker would write
+        # through a closed, possibly recycled, fd.
+        session = self._session("stale.bin")
+        session.touched_at = 0.0
+        self.server._sweep_once(time.time())
+        with self.assertRaises(ServerError):
+            with self.server._attach_worker("stale.bin"):
+                pass
+
+    def test_attached_session_survives_a_concurrent_sweep(self) -> None:
+        session = self._session("racing.bin")
+        session.touched_at = 0.0
+        with self.server._attach_worker("racing.bin") as attached:
+            self.server._sweep_once(time.time())
+            self.assertIn("racing.bin", self.server.sessions)
+            os.pwrite(attached.state.file_fd, b"x", 0)
+        session.state.close(remove_meta=True)
+
+    def test_sweeper_never_hands_out_a_closed_descriptor(self) -> None:
+        failures: list[str] = []
+        stop = threading.Event()
+
+        def sweeper() -> None:
+            while not stop.is_set():
+                self.server._sweep_once(time.time())
+
+        thread = threading.Thread(target=sweeper)
+        thread.start()
+        try:
+            for index in range(200):
+                name = f"race{index}.bin"
+                session = self._session(name)
+                session.touched_at = 0.0  # immediately eligible for expiry
+                try:
+                    with self.server._attach_worker(name) as attached:
+                        os.pwrite(attached.state.file_fd, b"x", 0)
+                except ServerError:
+                    pass  # swept before we attached, which is the safe outcome
+                except OSError as exc:
+                    failures.append(str(exc))
+                with self.server.sessions_lock:
+                    self.server.sessions.pop(name, None)
+        finally:
+            stop.set()
+            thread.join(timeout=10)
+        self.assertEqual(failures, [])
 
     def test_worker_activity_refreshes_the_timestamp(self) -> None:
         session = self._session("busy.bin")

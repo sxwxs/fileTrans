@@ -40,18 +40,25 @@ class UploadSession:
     def touch(self) -> None:
         self.touched_at = time.time()
 
-    @contextlib.contextmanager
-    def worker_active(self):
-        """Mark the session busy so the sweeper cannot close the file descriptor in use."""
+    def attach(self) -> None:
+        """Mark the session busy. Callers must hold Server.sessions_lock."""
         with self.lock:
             self.active_workers += 1
             self.touched_at = time.time()
+
+    def detach(self) -> None:
+        with self.lock:
+            self.active_workers -= 1
+            self.touched_at = time.time()
+
+    @contextlib.contextmanager
+    def worker_active(self):
+        """Mark the session busy so the sweeper cannot close the file descriptor in use."""
+        self.attach()
         try:
             yield
         finally:
-            with self.lock:
-                self.active_workers -= 1
-                self.touched_at = time.time()
+            self.detach()
 
     def is_idle(self, cutoff: float) -> bool:
         with self.lock:
@@ -108,7 +115,7 @@ class Server:
         can legitimately take longer than the TTL.
         """
         with self.sessions_lock:
-            stale = [key for key, session in self.sessions.items() if session.is_idle(cutoff)]
+            stale = [key for key, session in list(self.sessions.items()) if session.is_idle(cutoff)]
             dropped = [self.sessions.pop(key) for key in stale]
             for key, pending in list(self.pending_uploads.items()):
                 if pending.created_at < cutoff:
@@ -357,12 +364,30 @@ class Server:
         self._drop_pending_upload(session_id)
         send_message(sock, {"ok": True, "session": session_id, **self.sessions[session_id].summary()})
 
+    @contextlib.contextmanager
+    def _attach_worker(self, session_id: str):
+        """Look the session up and mark it busy atomically with respect to _sweep_once().
+
+        Doing this in two steps would leave a window where the sweeper can classify the
+        session as idle and close its file descriptor after the lookup returned it but
+        before the worker is counted, so the worker would then write through a closed
+        (and possibly recycled) descriptor.
+        """
+        with self.sessions_lock:
+            session = self.sessions.get(session_id)
+            if session is None:
+                raise ServerError(f"unknown upload session: {session_id}")
+            session.attach()
+        try:
+            yield session
+        finally:
+            session.detach()
+
     def _upload_worker(self, sock: socket.socket, request: dict) -> None:
-        session = self._get_session(request["session"])
-        worker_id = int(request["worker_id"])
-        if worker_id < 0 or worker_id >= session.state.meta.worker_count:
-            raise ServerError(f"invalid worker id: {worker_id}")
-        with session.worker_active():
+        with self._attach_worker(request["session"]) as session:
+            worker_id = int(request["worker_id"])
+            if worker_id < 0 or worker_id >= session.state.meta.worker_count:
+                raise ServerError(f"invalid worker id: {worker_id}")
             self._run_upload_worker(sock, session, worker_id)
         if session.state.is_complete():
             with self.sessions_lock:
