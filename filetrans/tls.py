@@ -126,10 +126,10 @@ def _generate_with_openssl(cert_path: Path, key_path: Path) -> bool:
 
 def _write_private_bytes(path: Path, payload: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, payload)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb", closefd=True) as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     try:
         path.chmod(0o600)
     except OSError:

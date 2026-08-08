@@ -29,11 +29,15 @@ def ensure_config_dir() -> Path:
 
 def _write_private(path: Path, content: str) -> None:
     ensure_config_dir()
+    _write_private_bytes(path, content.encode("utf-8"))
+
+
+def _write_private_bytes(path: Path, payload: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(fd, content.encode("utf-8"))
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb", closefd=True) as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
     try:
         path.chmod(0o600)
     except OSError:

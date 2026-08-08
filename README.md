@@ -2,7 +2,8 @@
 
 `filetrans` provides the `ft` command for resumable file transfer over plain TCP or TLS.
 
-- `ft` with the default `-a 0.0.0.0` runs as a server; `ft -s -a 127.0.0.1` binds a server to any address.
+- `ft` with the default `-a 0.0.0.0` runs as a server; `ft -s -a HOST` serves on a specific
+  bind address instead (for example `-a 127.0.0.1` to only accept local connections).
 - `ft -a HOST` acts as a client and supports `get`, `put`, `hash`, and `list`.
 - `ft web` starts an optional Flask-based web UI if `flask` is installed (`pip install filetrans[web]`).
 
@@ -50,7 +51,7 @@ If a server certificate is regenerated on purpose, delete its line from
 
 ```bash
 ft --root /srv/files
-ft -s -a 127.0.0.1 --root /srv/files
+ft -s -a 127.0.0.1 --root /srv/files    # serve on loopback only
 ft -a 10.0.0.2 -m list -t /srv/files
 ft -a 10.0.0.2 -m get -f /srv/files/movie.mkv -t ./movie.mkv
 ft -a 10.0.0.2 -m put -f ./movie.mkv -t /srv/uploads/movie.mkv

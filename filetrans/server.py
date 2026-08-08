@@ -119,6 +119,11 @@ class Server:
                             request = recv_message(sock)
                         except EOFError:
                             return
+                        except ProtocolError as exc:
+                            # Framing may be desynchronised now, so report the problem and
+                            # hang up instead of leaving the client waiting for a reply.
+                            send_message(sock, {"ok": False, "error": f"protocol error: {exc}"})
+                            return
                         action = request.get("action")
                         try:
                             if action == "stat":
@@ -186,10 +191,15 @@ class Server:
             send_message(sock, {"ok": False, "error": f"file not found: {path}"})
             return
         file_size = path.stat().st_size
-        offset = max(int(request.get("offset") or 0), 0)
+        offset = int(request.get("offset") or 0)
         length = request.get("length")
         length = file_size - offset if length is None else int(length)
-        length = max(min(length, file_size - offset), 0)
+        if offset < 0 or length < 0 or offset + length > file_size:
+            send_message(
+                sock,
+                {"ok": False, "error": f"range out of bounds: offset={offset} length={length} size={file_size}"},
+            )
+            return
         fd = os.open(path, os.O_RDONLY)
         try:
             send_message(sock, {"ok": True, "sha256": sha256_fd(fd, offset, length), "length": length})

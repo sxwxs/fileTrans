@@ -94,6 +94,31 @@ class EndToEndTests(unittest.TestCase):
             send_message(sock, {"action": "nope"})
             self.assertFalse(recv_message(sock)["ok"])
 
+    def test_hash_range_out_of_bounds_is_rejected(self) -> None:
+        with self.assertRaises(ClientError):
+            remote_hash(self.config, "sample.bin", offset=len(self.data) + 10)
+        with self.assertRaises(ClientError):
+            remote_hash(self.config, "sample.bin", offset=0, length=len(self.data) + 10)
+        with self.assertRaises(ClientError):
+            remote_hash(self.config, "sample.bin", offset=-1)
+
+    def test_protocol_error_gets_an_error_reply(self) -> None:
+        from filetrans.client import _connect
+        from filetrans.protocol import LENGTH_STRUCT, MAX_MESSAGE_SIZE, recv_message
+
+        with _connect(self.config) as sock:
+            sock.sendall(LENGTH_STRUCT.pack(MAX_MESSAGE_SIZE + 1))
+            reply = recv_message(sock)
+            self.assertFalse(reply["ok"])
+            self.assertIn("protocol error", reply["error"])
+
+        with _connect(self.config) as sock:
+            payload = b"not json at all"
+            sock.sendall(LENGTH_STRUCT.pack(len(payload)) + payload)
+            reply = recv_message(sock)
+            self.assertFalse(reply["ok"])
+            self.assertIn("protocol error", reply["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
