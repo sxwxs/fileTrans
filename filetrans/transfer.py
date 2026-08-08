@@ -99,9 +99,6 @@ class TransferState:
         return state
 
     def _bootstrap_progress(self) -> None:
-        for index, status in enumerate(self.meta.statuses):
-            if status == STATUS_DONE:
-                self.done_bytes += self.block_length(index)
         for worker_id, offset in enumerate(self.meta.worker_offsets):
             partial = self.meta.worker_lengths[worker_id]
             if offset or partial:
@@ -115,6 +112,21 @@ class TransferState:
                         resume_from=partial,
                     )
                     self.done_bytes += partial
+        owned = {task.block_index for task in self.worker_tasks.values()}
+        for index, status in enumerate(self.meta.statuses):
+            if status == STATUS_DONE:
+                self.done_bytes += self.block_length(index)
+                continue
+            if index in owned:
+                continue
+            # STATUS_WAIT_HASH is a transient state that the 60s flusher can persist if
+            # the process dies while _verify_existing_prefix() is hashing, and a
+            # STATUS_IN_PROGRESS block whose worker slot was cleared has no owner either.
+            # assign() only ever schedules STATUS_PENDING, so leaving these as they are
+            # makes every worker exit immediately and the caller report success for a
+            # file that was never written.
+            if status != STATUS_PENDING:
+                self.meta.statuses[index] = STATUS_PENDING
 
     def _verify_existing_prefix(self, existing_size: int, remote_hash: Callable[[int, int], str]) -> None:
         full_blocks, partial = divmod(existing_size, self.meta.block_size)

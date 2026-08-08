@@ -196,12 +196,33 @@ def known_host_fingerprint(host: str, port: int) -> str | None:
 
 def save_known_host(host: str, port: int, fingerprint: str) -> None:
     with config_lock():
-        rows = []
-        if KNOWN_HOSTS_FILE.exists():
-            rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
-        rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
-        rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
-        _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
+        _save_known_host_locked(host, port, fingerprint)
+
+
+def _save_known_host_locked(host: str, port: int, fingerprint: str) -> None:
+    rows = []
+    if KNOWN_HOSTS_FILE.exists():
+        rows = [line for line in KNOWN_HOSTS_FILE.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [row for row in rows if row.split("\t")[:2] != [host, str(port)]]
+    rows.append("\t".join([host, str(port), fingerprint.strip().lower()]))
+    _write_private(KNOWN_HOSTS_FILE, "\n".join(rows) + "\n")
+
+
+def pin_known_host(host: str, port: int, fingerprint: str) -> str:
+    """Atomically pin `fingerprint` for host:port and return the fingerprint that won.
+
+    Trust on first use is a compare-and-set, not a blind write: if another connection
+    pinned a certificate while this one was still handshaking, its value is kept and
+    returned, so the caller can notice that it is talking to a different certificate
+    than the one now trusted instead of both sides overwriting each other.
+    """
+    with config_lock():
+        existing = load_known_hosts().get(f"{host}:{port}")
+        if existing:
+            return existing
+        value = fingerprint.strip().lower()
+        _save_known_host_locked(host, port, value)
+        return value
 
 
 def forget_known_host(host: str, port: int) -> bool:

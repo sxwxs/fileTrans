@@ -66,6 +66,20 @@ class MetaInfo:
         magic, start_time, worker_count, block_size, file_size, block_count = HEADER_STRUCT.unpack_from(data, 0)
         if magic != MAGIC:
             raise ValueError(f"unsupported meta magic: {magic!r}")
+        # A length check alone accepts headers that are structurally fine but
+        # semantically impossible; those would silently disable parts of the transfer
+        # (a short status table omits real blocks, a zero block size makes every block
+        # empty) and the client would then report success for an incomplete file.
+        if worker_count < 1:
+            raise ValueError(f"invalid meta worker count: {worker_count}")
+        if block_size < 1:
+            raise ValueError(f"invalid meta block size: {block_size}")
+        expected_blocks = math.ceil(file_size / block_size) if file_size else 0
+        if block_count != expected_blocks:
+            raise ValueError(
+                f"meta block count {block_count} does not match file size {file_size} "
+                f"and block size {block_size} (expected {expected_blocks})"
+            )
         offset = HEADER_STRUCT.size
         expected = offset + worker_count * WORKER_STRUCT.size + block_count
         if len(data) < expected:
@@ -80,6 +94,16 @@ class MetaInfo:
         statuses = bytearray(data[offset : offset + block_count])
         if len(statuses) != block_count:
             raise ValueError("meta file does not contain full block status table")
+        unknown = sorted({status for status in statuses if status not in STATUS_NAMES})
+        if unknown:
+            # An unknown status is never scheduled and never counted as done, so a worker
+            # would exit with nothing to do while the block stays unwritten.
+            raise ValueError(f"meta file contains unknown block status values: {unknown}")
+        for index, (start, length) in enumerate(zip(worker_offsets, worker_lengths, strict=True)):
+            if start < 0 or start > file_size:
+                raise ValueError(f"meta worker {index} offset out of range: {start}")
+            if length < 0 or length > block_size or start + length > file_size:
+                raise ValueError(f"meta worker {index} length out of range: {length}")
         return cls(
             path=path,
             start_time=start_time,

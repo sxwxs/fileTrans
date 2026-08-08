@@ -13,7 +13,10 @@ Key behaviors:
 - Optional TLS by default, disabled with `-n`. The server certificate is generated locally on
   first use (never shipped with the package) and clients pin its fingerprint.
 - Block-based parallel transfer with resumable `.ft.meta` files. The server bounds the
-  client-supplied worker count, block size and block count.
+  client-supplied worker count, block size and block count; the block ceiling is derived from
+  the protocol message limit, so an accepted transfer can never produce a hash exchange the
+  peer rejects as too large. `.ft.meta` files are validated on load, and states that only exist
+  while a transfer runs are reset to pending on resume.
 - Token-based authentication. The server generates a random token on first run and stores it
   in `~/.ft/token.txt` (mode `0600`); later starts reuse it and print it at startup.
 - `--root DIR` confines all server file access to `DIR`. Without it the server exposes the
@@ -36,7 +39,10 @@ shipped a hard-coded key) are detected and regenerated automatically.
 
 Since the certificate is self-signed, clients pin it on first contact and store the fingerprint
 in `~/.ft/known-hosts.tsv`. If the fingerprint later changes, the transfer aborts with a
-mismatch error instead of silently trusting a possible man-in-the-middle.
+mismatch error instead of silently trusting a possible man-in-the-middle. First-use pinning is a
+compare-and-set under a lock file: if two first connections race, the certificate pinned first
+wins and the other connection aborts with a mismatch rather than sending its token to a
+certificate that is not the trusted one.
 
 ```bash
 ft --show-fingerprint                  # print the local server certificate fingerprint

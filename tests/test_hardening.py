@@ -256,5 +256,142 @@ class ConcurrentConfigTests(unittest.TestCase):
         self.assertEqual(len(self.config.load_host_entries()), 8)
 
 
+class ProtocolLimitTests(unittest.TestCase):
+    """Accepted upload parameters must produce messages the protocol can carry."""
+
+    def test_worst_case_hash_exchange_fits_in_one_message(self) -> None:
+        # A server-approved transfer must never yield a need_hashes/hashes pair that the
+        # peer rejects with "message too large"; the block ceiling is derived from that.
+        import json
+
+        from filetrans.protocol import MAX_MESSAGE_SIZE
+
+        offset = 2**63 - 1
+        need = {
+            "ok": True,
+            "session": "f" * 32,
+            "need_hashes": [{"offset": offset, "length": offset}] * MAX_BLOCK_COUNT,
+        }
+        reply = {
+            "action": "upload_hashes",
+            "session": "f" * 32,
+            "hashes": [{"offset": offset, "length": offset, "sha256": "a" * 64}] * MAX_BLOCK_COUNT,
+        }
+        for message in (need, reply):
+            encoded = json.dumps(message).encode("utf-8")
+            self.assertLess(len(encoded), MAX_MESSAGE_SIZE, f"{len(encoded)} bytes")
+
+
+class TrustOnFirstUseTests(unittest.TestCase):
+    """First-use pinning is a compare-and-set, not a blind write."""
+
+    def setUp(self) -> None:
+        from filetrans import config
+
+        self.config = config
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name) / ".ft"
+        self._saved = (config.CONFIG_DIR, config.KNOWN_HOSTS_FILE)
+        config.CONFIG_DIR = base
+        config.KNOWN_HOSTS_FILE = base / "known-hosts.tsv"
+
+    def tearDown(self) -> None:
+        self.config.CONFIG_DIR, self.config.KNOWN_HOSTS_FILE = self._saved
+        self._tmp.cleanup()
+
+    def test_the_first_pin_wins_and_is_returned_to_the_loser(self) -> None:
+        first = self.config.pin_known_host("h", 1, "ab" * 32)
+        second = self.config.pin_known_host("h", 1, "cd" * 32)
+        self.assertEqual(first, "ab" * 32)
+        self.assertEqual(second, "ab" * 32, "the loser must learn the pin that won")
+        self.assertEqual(self.config.known_host_fingerprint("h", 1), "ab" * 32)
+
+    def test_concurrent_first_connections_agree_on_one_certificate(self) -> None:
+        winners: list[str] = []
+        barrier = threading.Barrier(8)
+
+        def worker(index: int) -> None:
+            barrier.wait(timeout=10)
+            winners.append(self.config.pin_known_host("h", 1, f"{index:02x}" * 32))
+
+        threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(len(set(winners)), 1)
+        self.assertEqual(winners[0], self.config.known_host_fingerprint("h", 1))
+
+    def test_the_losing_connection_refuses_to_send_the_token(self) -> None:
+        import filetrans.client as client_module
+
+        config = client_module.ClientConfig(host="h", port=1, token="t", use_tls=True)
+        other = "cd" * 32
+
+        class _Sock:
+            def getpeercert(self, binary_form: bool = False) -> bytes:
+                return b"der"
+
+        original_pin = client_module.pin_known_host
+        original_fingerprint = client_module.fingerprint_from_der
+        # Simulate losing the race: another connection pinned a different certificate
+        # between the lookup and the write.
+        client_module.pin_known_host = lambda host, port, fingerprint: other
+        client_module.fingerprint_from_der = lambda der: "ab" * 32
+        try:
+            with self.assertRaises(client_module.FingerprintMismatch):
+                client_module._verify_fingerprint(config, _Sock())
+        finally:
+            client_module.pin_known_host = original_pin
+            client_module.fingerprint_from_der = original_fingerprint
+
+
+class UploadCompletionTests(unittest.TestCase):
+    """A worker exiting only means nothing was schedulable for it, not that the upload
+    finished; the client confirms completeness once, after all workers joined."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = Server("127.0.0.1", 0, "tok", use_tls=False, root=self.root)
+
+    def tearDown(self) -> None:
+        for session in list(self.server.sessions.values()):
+            session.state.close(remove_meta=True)
+        self._tmp.cleanup()
+
+    def _session(self) -> str:
+        request = {
+            "target": "upload.bin",
+            "file_size": 4 * MIN_BLOCK_SIZE,
+            "workers": 2,
+            "block_size": MIN_BLOCK_SIZE,
+        }
+        with _PatchedSend() as sent:
+            self.server._upload_prepare(_CollectingSocket(), request)
+        return sent.messages[0]["session"]
+
+    def test_status_reports_missing_blocks(self) -> None:
+        session_id = self._session()
+        with _PatchedSend() as sent:
+            self.server._upload_status(_CollectingSocket(), {"session": session_id})
+        self.assertEqual(sent.messages[0]["complete"], False)
+        self.assertEqual(sent.messages[0]["pending_blocks"], 4)
+
+    def test_status_reports_a_finished_session(self) -> None:
+        session_id = self._session()
+        state = self.server.sessions[session_id].state
+        state.meta.statuses = bytearray([3] * state.meta.block_count)
+        with _PatchedSend() as sent:
+            self.server._upload_status(_CollectingSocket(), {"session": session_id})
+        self.assertEqual(sent.messages[0]["complete"], True)
+
+    def test_unknown_session_counts_as_finished(self) -> None:
+        # The last worker to leave removes a completed session.
+        with _PatchedSend() as sent:
+            self.server._upload_status(_CollectingSocket(), {"session": "gone"})
+        self.assertEqual(sent.messages[0], {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

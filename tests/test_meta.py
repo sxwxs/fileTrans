@@ -65,5 +65,56 @@ class MetaInfoTests(unittest.TestCase):
                 MetaInfo.load(path)
 
 
+class CorruptMetaTests(unittest.TestCase):
+    """A structurally valid header can still be semantically impossible.
+
+    Loading such a file silently disables part of the transfer: unschedulable blocks make
+    every worker exit with nothing to do and the caller reports success for a file that
+    was never fully written. Reject the file instead.
+    """
+
+    def _write(self, path: Path, **overrides) -> None:
+        meta = MetaInfo.create(path, worker_count=2, block_size=1024, file_size=4096)
+        for key, value in overrides.items():
+            setattr(meta, key, value)
+        meta.write()
+
+    def test_zero_block_size_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            self._write(path, block_size=0, block_count=0)
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_zero_worker_count_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            self._write(path, worker_count=0, worker_offsets=[], worker_lengths=[])
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_block_count_must_match_file_and_block_size(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            # Two blocks short: the missing blocks would never be scheduled or written.
+            self._write(path, block_count=2, statuses=bytearray([STATUS_DONE] * 2))
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_unknown_status_byte_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            self._write(path, statuses=bytearray([STATUS_DONE, 9, STATUS_DONE, STATUS_DONE]))
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+    def test_worker_offset_outside_the_file_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.ft.meta"
+            self._write(path, worker_offsets=[99999, 0])
+            with self.assertRaises(ValueError):
+                MetaInfo.load(path)
+
+
 if __name__ == "__main__":
     unittest.main()

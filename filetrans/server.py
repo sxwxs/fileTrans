@@ -10,8 +10,16 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .meta import meta_path_for
-from .protocol import ProtocolError, recv_into_fd, recv_message, send_file_range, send_message, sha256_fd
+from .meta import STATUS_DONE, meta_path_for
+from .protocol import (
+    MAX_MESSAGE_SIZE,
+    ProtocolError,
+    recv_into_fd,
+    recv_message,
+    send_file_range,
+    send_message,
+    sha256_fd,
+)
 from .tls import create_server_context
 from .transfer import TransferState
 
@@ -22,7 +30,13 @@ SESSION_SWEEP_INTERVAL = 60.0
 # allocations on this side, so they are bounded rather than merely checked for positivity.
 MAX_WORKERS = 64
 MIN_BLOCK_SIZE = 64 * 1024
-MAX_BLOCK_COUNT = 1_000_000
+# Worst-case JSON for one entry of the hash exchange, which is the largest per-block
+# payload the protocol carries:
+#   {"offset": <20>, "length": <20>, "sha256": "<64 hex>"},
+# plus separators and quoting. The block ceiling is derived from it so that a transfer
+# the server accepts can never produce a response the client rejects as too large.
+HASH_ENTRY_MAX_BYTES = 160
+MAX_BLOCK_COUNT = MAX_MESSAGE_SIZE // HASH_ENTRY_MAX_BYTES
 
 
 class ServerError(RuntimeError):
@@ -185,6 +199,8 @@ class Server:
                             elif action == "upload_worker":
                                 self._upload_worker(sock, request)
                                 return
+                            elif action == "upload_status":
+                                self._upload_status(sock, request)
                             else:
                                 send_message(sock, {"ok": False, "error": f"unknown action: {action}"})
                         except (OSError, ProtocolError, EOFError):
@@ -383,6 +399,27 @@ class Server:
         finally:
             session.detach()
 
+    def _upload_status(self, sock: socket.socket, request: dict) -> None:
+        """Report whether a session still has unwritten blocks.
+
+        A single worker connection cannot answer this: it stops when nothing is
+        schedulable, which is normal while its peers are still transferring. The client
+        therefore asks once, after all of its workers have joined.
+        """
+        session_id = request["session"]
+        with self.sessions_lock:
+            session = self.sessions.get(session_id)
+        if session is None:
+            # Completed sessions are removed by the last worker to leave.
+            send_message(sock, {"ok": True, "known": False, "complete": True, "pending_blocks": 0})
+            return
+        with session.state.lock:
+            pending = sum(1 for status in session.state.meta.statuses if status != STATUS_DONE)
+        send_message(
+            sock,
+            {"ok": True, "known": True, "complete": pending == 0, "pending_blocks": pending},
+        )
+
     def _upload_worker(self, sock: socket.socket, request: dict) -> None:
         with self._attach_worker(request["session"]) as session:
             worker_id = int(request["worker_id"])
@@ -400,7 +437,7 @@ class Server:
             session.touch()
             task = session.state.assign(worker_id)
             if task is None:
-                send_message(sock, {"ok": True, "cmd": "done"})
+                send_message(sock, {"ok": True, "cmd": "done", "complete": session.state.is_complete()})
                 return
             send_message(
                 sock,
