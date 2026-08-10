@@ -5,10 +5,30 @@ import json
 import os
 import socket
 import struct
-from pathlib import Path
 
 LENGTH_STRUCT = struct.Struct(">Q")
 CHUNK_SIZE = 1024 * 1024
+MAX_MESSAGE_SIZE = 16 * 1024 * 1024
+
+# Transfer parameters bound allocations on both ends (per-worker lists and one thread per
+# worker on the client, session state on the server), so they live with the protocol
+# rather than in one peer: a client that stays inside them can never be rejected by a
+# server that enforces them.
+MAX_WORKERS = 64
+MIN_BLOCK_SIZE = 64 * 1024
+# The meta header stores the block size in a 32-bit field and the file size in a 64-bit
+# one (see meta.HEADER_STRUCT), so anything wider cannot be persisted. Rejecting it up
+# front matters because TransferState has already opened and truncated the target by the
+# time struct.pack() would notice.
+MAX_BLOCK_SIZE = 2**32 - 1
+MAX_FILE_SIZE = 2**64 - 1
+# Worst-case JSON for one entry of the hash exchange, which is the largest per-block
+# payload the protocol carries:
+#   {"offset": <20>, "length": <20>, "sha256": "<64 hex>"},
+# plus separators and quoting. The block ceiling is derived from it so that a transfer
+# the server accepts can never produce a response the client rejects as too large.
+HASH_ENTRY_MAX_BYTES = 160
+MAX_BLOCK_COUNT = MAX_MESSAGE_SIZE // HASH_ENTRY_MAX_BYTES
 
 
 class ProtocolError(RuntimeError):
@@ -35,6 +55,8 @@ def send_message(sock: socket.socket, payload: dict) -> None:
 
 def recv_message(sock: socket.socket) -> dict:
     size = LENGTH_STRUCT.unpack(_read_exact(sock, LENGTH_STRUCT.size))[0]
+    if size > MAX_MESSAGE_SIZE:
+        raise ProtocolError(f"message too large: {size} bytes")
     data = _read_exact(sock, size)
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -43,21 +65,6 @@ def recv_message(sock: socket.socket) -> dict:
     if not isinstance(payload, dict):
         raise ProtocolError("payload must be a json object")
     return payload
-
-
-def sha256_file(path: Path, offset: int = 0, length: int | None = None) -> str:
-    hasher = hashlib.sha256()
-    file_size = path.stat().st_size
-    remaining = file_size - offset if length is None else length
-    with path.open("rb") as handle:
-        handle.seek(offset)
-        while remaining > 0:
-            chunk = handle.read(min(CHUNK_SIZE, remaining))
-            if not chunk:
-                break
-            hasher.update(chunk)
-            remaining -= len(chunk)
-    return hasher.hexdigest()
 
 
 def sha256_fd(fd: int, offset: int = 0, length: int | None = None) -> str:
@@ -88,6 +95,10 @@ def send_file_range(sock: socket.socket, fd: int, offset: int, length: int) -> N
 
 
 def recv_into_fd(sock: socket.socket, fd: int, offset: int, length: int, on_chunk=None) -> None:
+    # A negative length would otherwise skip the loop and look like a completed transfer
+    # to the caller, which then marks the range as done without a single byte written.
+    if length < 0:
+        raise ProtocolError(f"negative receive length: {length}")
     remaining = length
     cursor = offset
     while remaining > 0:

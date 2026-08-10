@@ -1,80 +1,219 @@
+"""TLS material handling.
+
+The server owns a self-signed certificate that is generated locally on first use and
+stored in the config directory; nothing secret is ever shipped inside this package.
+
+Because the certificate is self-signed there is no CA to validate it against, so clients
+pin the server certificate fingerprint on first contact (trust on first use) and refuse to
+connect when it changes afterwards.
+"""
+
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import os
+import shutil
 import ssl
+import subprocess
+import tempfile
+from pathlib import Path
 
-from .config import TLS_CERT_FILE, TLS_KEY_FILE, ensure_config_dir
+from .config import (
+    TLS_CERT_FILE,
+    TLS_KEY_FILE,
+    config_lock,
+    ensure_config_dir,
+    harden_permissions,
+    write_private_bytes,
+)
 
-CERT_PEM = """-----BEGIN CERTIFICATE-----
-MIIDCTCCAfGgAwIBAgIUR0/3LyvQRCio+bLy9zgSLTipKZ4wDQYJKoZIhvcNAQEL
-BQAwFDESMBAGA1UEAwwJZmlsZXRyYW5zMB4XDTI2MDMxNjE0MDQ0NVoXDTM2MDMx
-MzE0MDQ0NVowFDESMBAGA1UEAwwJZmlsZXRyYW5zMIIBIjANBgkqhkiG9w0BAQEF
-AAOCAQ8AMIIBCgKCAQEAtp9Ic8tfN4Cx61vLo31j3sm9bB8QtICfN1fO3vRzEIuc
-CgbJeEAB8TiTeXICYgElu8ffK2knacwM2iL2DEVIV1YAZIWkAjFOoNK2jY0XAFI0
-scQEEl1pMGt/euHY/SvZbfRYhumgFmy+ECsm+FPu6vla8WOsVCsRcRZxaWjcbREE
-+JsZ6kgE9y9Bbu++rUhUAGlmPSUTeQlaHVZnL2JQbfpr+zo+A34bueKQgd1p1b++
-vhnG+PID5wGzwDqywcIbQIOSPnPGR7PKGZtyR+4311bpgbxG73tZzIe5IdHW0/PC
-naalVh33yvOYEyIAdWxdHISohPhupOMaF55xKMKnIwIDAQABo1MwUTAdBgNVHQ4E
-FgQUYePFonqnZSMdX4OfFHVFBkfA3w0wHwYDVR0jBBgwFoAUYePFonqnZSMdX4Of
-FHVFBkfA3w0wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEALROO
-Pk5Ufv3jU4WGUrrUmTl1sem4vvvxfXdryKKUS5S/qJ3q2YUxR7JsgMiUirE6Ac2F
-nNXVfJ8HJ4B+/IAzTQSzVY80GoFnZf+LaNtRWESgrPIhO/8Ke5eUEYeZORIPSCY8
-dIa8YGh8lv/3Tfl+0bhX0gv/+30KBRbrVphhxHV8UAJnbp05FC0V7z8CpwRuTnv3
-tWPIqpr6dY5tsIAWu6u7dm5GzcZABB0ZWwhfm1NfC3ioC7wHQVOmMzOcJ5Ls0qxM
-WlGw738Yw4OBWduiDmMUv8Tzq5C4ev61krWi9fwbrq8HGRwAaCI03MHm700Ko3ZG
-dZNsWG7+HYpAHYzNdg==
------END CERTIFICATE-----
-"""
+CERT_DAYS = 3650
+CERT_COMMON_NAME = "filetrans"
 
-KEY_PEM = """-----BEGIN PRIVATE KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC2n0hzy183gLHr
-W8ujfWPeyb1sHxC0gJ83V87e9HMQi5wKBsl4QAHxOJN5cgJiASW7x98raSdpzAza
-IvYMRUhXVgBkhaQCMU6g0raNjRcAUjSxxAQSXWkwa3964dj9K9lt9FiG6aAWbL4Q
-Kyb4U+7q+VrxY6xUKxFxFnFpaNxtEQT4mxnqSAT3L0Fu776tSFQAaWY9JRN5CVod
-VmcvYlBt+mv7Oj4Dfhu54pCB3WnVv76+Gcb48gPnAbPAOrLBwhtAg5I+c8ZHs8oZ
-m3JH7jfXVumBvEbve1nMh7kh0dbT88KdpqVWHffK85gTIgB1bF0chKiE+G6k4xoX
-nnEowqcjAgMBAAECggEAD+Sh0g3/bd2h3klBWiuV7vQgq5GyivrsoEzggI/GmciE
-nmzDyNbNNHiHgRi2c2AFMCfvWKBQoUj0T2GehyfaaVtfMmBdCyHOZXmhEIWYXFtL
-IbNc5VpCxsd8My4Hi9Tumb6bm7YmS/1PtymCPTdUwhdMXlidzT9oR6671QAeutEL
-whUvCVCVHA11gsT+1Akd2/TElfjTt+pWTrrJTl+Z8TB1vlXeUx7bx4MuB78RUYWS
-SElz85T95QNoZoUsSSJCb6J61Vpbo+oi5DQ9SvEzBmNC9jDp0enJ5WNtTyfQESor
-JL6T/QH6pxR0n+cJYGwfPXQakcuHOyqrtHy1bcE56QKBgQD9QLdfdyUnUFBA/UI6
-XdwQLh01hVLOoJAu2JaMs8L91U2XXOD2bCzQeeQh+7Svh9c7ZgWII433rA+pg0tL
-BXVJZVDKR9y5ZablqOrN2LaOaSJk5wRFLM+Q/45UtnAZwx4nd9C6RZHi3PcLwvvT
-Ai4F/CrRXa3+BqFhMb98/BQEewKBgQC4mmzkA1hwazdaveoKHDZAOjj0j89//ibL
-qT36WAhtsZctOuyPyeT4G1jq26j7oUlcUrosbeOiNlqJFeHWF+KkTZGDAWBQT2CL
-MbA9Dok9xUTF5C2gdUjvMQ14JIDbKXctXRnoetutd7uc+MBYEe76E7NRLViIVL1u
-KGTZRI3LeQKBgF9um6slwqJl6VgUF3jXFa4jMm6QpvumFa8RfunWc4wjbPG01jEF
-4n1M8WK87wGWNszzTPJYM485D03ZY+4JSIE35JHVMp/KZnH0jUa0e1Z+168ePsWy
-dSU2p/PUK7oJhLtqswT+YlMS4SVVfH+vOpiWxavPmVk4Nmfhzz7R3tkxAoGAKC5s
-z0CvKmEb/mNiIus7H8XMiecXmlt+pEvlUq2AwCesqUqvHSkr7pk9RHmlkYfsyOy0
-22Db8H32POqHaqtuSKcdqi9NgI2WjRW2r8OPOePLcWuWRtvgkTfTH7iKV6nx5+zg
-68p6MIrkSmmWrFTS+Jn7KQs+vwX66ZRfRy910bkCgYEAn/B/NtmGKm3JjjgHvce2
-TNVnfOpZRvOFfnN8Y6d5ygIGZgAnAgDKzrV1GAYTzvJrLT/GV711VNoTj2qQtqMx
-sXZh8z+i5+5ncpPUFZGQqk7K1ystJpzyOO6CiKa7BblRKlP5FYPalejE0sXCQj8x
-e3rBSJbYDQ/YdKmpXaGliU0=
------END PRIVATE KEY-----
-"""
+# Fingerprint of the certificate that older releases shipped hard-coded in this module.
+# Its private key was public, so any file still containing it is replaced automatically.
+LEGACY_CERT_FINGERPRINT = "e727c449e2dac03cc186b6b7713324aee5b71bc0475d208b1f8237f1f425957b"
+
+
+class TLSError(RuntimeError):
+    """Raised when TLS material cannot be created or verified."""
+
+
+def fingerprint_from_der(der: bytes) -> str:
+    return hashlib.sha256(der).hexdigest()
+
+
+def fingerprint_from_pem(pem: str) -> str:
+    return fingerprint_from_der(ssl.PEM_cert_to_DER_cert(pem))
+
+
+def format_fingerprint(fingerprint: str) -> str:
+    """Render a hex fingerprint in the usual colon separated form."""
+    raw = normalize_fingerprint(fingerprint)
+    return ":".join(raw[index : index + 2] for index in range(0, len(raw), 2))
+
+
+def normalize_fingerprint(fingerprint: str) -> str:
+    return fingerprint.strip().lower().replace(":", "").replace(" ", "")
+
+
+def _generate_with_cryptography(cert_path: Path, key_path: Path) -> bool:
+    try:
+        import datetime
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        return False
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=3072)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, CERT_COMMON_NAME)])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=CERT_DAYS))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(CERT_COMMON_NAME), x509.DNSName("localhost")]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    _write_private_bytes(
+        key_path,
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        ),
+    )
+    cert_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    return True
+
+
+def _generate_with_openssl(cert_path: Path, key_path: Path) -> bool:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_cert = Path(tmp) / "cert.pem"
+        tmp_key = Path(tmp) / "key.pem"
+        command = [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:3072",
+            "-nodes",
+            "-days",
+            str(CERT_DAYS),
+            "-subj",
+            f"/CN={CERT_COMMON_NAME}",
+            "-addext",
+            f"subjectAltName=DNS:{CERT_COMMON_NAME},DNS:localhost",
+            "-keyout",
+            str(tmp_key),
+            "-out",
+            str(tmp_cert),
+        ]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise TLSError(f"openssl failed to create a certificate: {result.stderr.strip()}")
+        _write_private_bytes(key_path, tmp_key.read_bytes())
+        cert_path.write_bytes(tmp_cert.read_bytes())
+    return True
+
+
+def _write_private_bytes(path: Path, payload: bytes) -> None:
+    write_private_bytes(path, payload)
+
+
+def generate_self_signed(cert_path: Path, key_path: Path) -> None:
+    if _generate_with_cryptography(cert_path, key_path):
+        return
+    if _generate_with_openssl(cert_path, key_path):
+        return
+    raise TLSError(
+        "cannot create a TLS certificate: install the `cryptography` package or the "
+        "`openssl` command line tool, or run with -n to disable TLS"
+    )
+
+
+@contextlib.contextmanager
+def _generation_lock():
+    """Serialize certificate creation between concurrently starting servers."""
+    with config_lock():
+        yield
+
+
+def _pair_is_usable(cert_path: Path, key_path: Path) -> bool:
+    """True when certificate and key exist, match each other, and are not the legacy pair."""
+    if not cert_path.exists() or not key_path.exists():
+        return False
+    try:
+        if fingerprint_from_pem(cert_path.read_text(encoding="utf-8")) == LEGACY_CERT_FINGERPRINT:
+            return False
+    except (OSError, ValueError):
+        return False
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(str(cert_path), str(key_path))
+    except (ssl.SSLError, OSError, ValueError):
+        return False
+    return True
 
 
 def ensure_tls_material() -> tuple[str, str]:
+    """Return paths to the local certificate and key, creating them when needed.
+
+    The two files are validated as a pair, so a half-written, mismatched or legacy set is
+    replaced instead of being trusted forever. Creation is serialized with a lock file and
+    published with atomic renames, so concurrent first starts cannot leave the certificate
+    of one process next to the key of another.
+    """
     ensure_config_dir()
-    if not TLS_CERT_FILE.exists():
-        TLS_CERT_FILE.write_text(CERT_PEM, encoding="utf-8")
-    if not TLS_KEY_FILE.exists():
-        TLS_KEY_FILE.write_text(KEY_PEM, encoding="utf-8")
+    if _pair_is_usable(TLS_CERT_FILE, TLS_KEY_FILE):
+        harden_permissions(TLS_KEY_FILE)
+        return str(TLS_CERT_FILE), str(TLS_KEY_FILE)
+    with _generation_lock():
+        # Another process may have generated the pair while we waited for the lock.
+        if not _pair_is_usable(TLS_CERT_FILE, TLS_KEY_FILE):
+            with tempfile.TemporaryDirectory(dir=str(TLS_CERT_FILE.parent)) as staging:
+                tmp_cert = Path(staging) / "cert.pem"
+                tmp_key = Path(staging) / "key.pem"
+                generate_self_signed(tmp_cert, tmp_key)
+                if not _pair_is_usable(tmp_cert, tmp_key):
+                    raise TLSError("generated TLS certificate and key do not match")
+                os.replace(tmp_key, TLS_KEY_FILE)
+                os.replace(tmp_cert, TLS_CERT_FILE)
+        harden_permissions(TLS_KEY_FILE)
     return str(TLS_CERT_FILE), str(TLS_KEY_FILE)
+
+
+def server_fingerprint() -> str:
+    cert_path, _ = ensure_tls_material()
+    return fingerprint_from_pem(Path(cert_path).read_text(encoding="utf-8"))
 
 
 def create_server_context() -> ssl.SSLContext:
     cert_path, key_path = ensure_tls_material()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(certfile=cert_path, keyfile=key_path)
     return context
 
 
 def create_client_context() -> ssl.SSLContext:
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    """Context for self-signed peers; the caller must pin the certificate fingerprint."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
-    context.load_verify_locations(cadata=CERT_PEM)
+    context.verify_mode = ssl.CERT_NONE
     return context
-

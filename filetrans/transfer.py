@@ -16,7 +16,7 @@ from .meta import (
     STATUS_WAIT_HASH,
     meta_path_for,
 )
-from .protocol import sha256_fd
+from .protocol import MAX_BLOCK_SIZE, MAX_FILE_SIZE, sha256_fd
 
 
 def human_size(value: float) -> str:
@@ -26,7 +26,7 @@ def human_size(value: float) -> str:
         if current < 1024 or unit == units[-1]:
             return f"{current:.1f}{unit}"
         current /= 1024
-    return f"{current:.1f}TiB"
+    return f"{current:.1f}TiB"  # pragma: no cover - unreachable guard
 
 
 @dataclass
@@ -42,21 +42,49 @@ class TransferTask:
 
 
 class TransferState:
-    def __init__(self, target: Path, meta: MetaInfo):
+    def __init__(self, target: Path, meta: MetaInfo, no_follow: bool = False):
         self.target = target
         self.meta = meta
         self.lock = threading.Lock()
         self._closed = False
-        self.file_fd = os.open(target, os.O_RDWR | os.O_CREAT, 0o644)
-        os.ftruncate(self.file_fd, meta.file_size)
-        self.done_bytes = 0
-        self.worker_done = [0] * meta.worker_count
-        self.worker_tasks: dict[int, TransferTask] = {}
-        self.resume_map: dict[int, int] = {}
+        # The server resolves the path before calling us, so the final component is never
+        # legitimately a symlink there; O_NOFOLLOW closes the swap window between the
+        # root check and this open.
+        flags = os.O_RDWR | os.O_CREAT | (getattr(os, "O_NOFOLLOW", 0) if no_follow else 0)
+        self.file_fd = os.open(target, flags, 0o644)
         self.stop_flusher = threading.Event()
         self.flusher = threading.Thread(target=self._flush_loop, name="ft-meta-flusher", daemon=True)
-        self._bootstrap_progress()
+        # Everything that can still fail runs before the flusher exists, and is undone by
+        # _abort() if it does: an exception here leaves no caller holding the object, so
+        # the descriptor and the thread would otherwise be leaked for the process
+        # lifetime. A peer that can trigger the failure repeatedly could then exhaust both.
+        try:
+            os.ftruncate(self.file_fd, meta.file_size)
+            self.done_bytes = 0
+            self.worker_done = [0] * meta.worker_count
+            self.worker_tasks: dict[int, TransferTask] = {}
+            self.resume_map: dict[int, int] = {}
+            self._bootstrap_progress()
+        except BaseException:
+            self._abort()
+            raise
         self.flusher.start()
+
+    def _abort(self) -> None:
+        """Release the descriptor and the flusher without touching the meta file.
+
+        Used on construction and preparation failures, where the meta file may be exactly
+        what could not be written; close() would try to write it again and mask the
+        original error.
+        """
+        self._closed = True
+        self.stop_flusher.set()
+        if self.flusher.is_alive():
+            self.flusher.join(timeout=5)
+        try:
+            os.close(self.file_fd)
+        except OSError:
+            pass
 
     @classmethod
     def prepare(
@@ -67,32 +95,50 @@ class TransferState:
         block_size: int,
         remote_hash: Callable[[int, int], str] | None = None,
         existing_size: int | None = None,
+        no_follow: bool = False,
     ) -> "TransferState":
         target = target.expanduser()
         target.parent.mkdir(parents=True, exist_ok=True)
+        if worker_count < 1:
+            raise ValueError(f"worker count must be positive: {worker_count}")
+        if block_size < 1:
+            raise ValueError(f"block size must be positive: {block_size}")
+        if block_size > MAX_BLOCK_SIZE:
+            raise ValueError(f"block size must be at most {MAX_BLOCK_SIZE}: {block_size}")
+        if file_size < 0 or file_size > MAX_FILE_SIZE:
+            raise ValueError(f"file size out of range: {file_size}")
         meta_path = meta_path_for(target)
         if meta_path.exists():
-            meta = MetaInfo.load(meta_path)
+            meta = MetaInfo.load(meta_path, no_follow=no_follow)
             if meta.file_size != file_size or meta.block_size != block_size or meta.worker_count != worker_count:
                 raise ValueError(f"incompatible existing meta file: {meta_path}")
-            return cls(target, meta)
+            return cls(target, meta, no_follow=no_follow)
 
         actual_existing_size = existing_size
         if actual_existing_size is None:
             actual_existing_size = target.stat().st_size if target.exists() else 0
         if actual_existing_size > file_size:
             raise ValueError(f"existing file is larger than source: {target}")
-        meta = MetaInfo.create(meta_path, worker_count=worker_count, block_size=block_size, file_size=file_size)
-        state = cls(target, meta)
-        if actual_existing_size and remote_hash is not None:
-            state._verify_existing_prefix(actual_existing_size, remote_hash)
-        state.flush()
+        meta = MetaInfo.create(
+            meta_path,
+            worker_count=worker_count,
+            block_size=block_size,
+            file_size=file_size,
+            no_follow=no_follow,
+        )
+        state = cls(target, meta, no_follow=no_follow)
+        try:
+            if actual_existing_size and remote_hash is not None:
+                state._verify_existing_prefix(actual_existing_size, remote_hash)
+            state.flush()
+        except BaseException:
+            # remote_hash reaches out to the peer and flush() writes the meta file, so
+            # both can fail after the descriptor and the flusher already exist.
+            state._abort()
+            raise
         return state
 
     def _bootstrap_progress(self) -> None:
-        for index, status in enumerate(self.meta.statuses):
-            if status == STATUS_DONE:
-                self.done_bytes += self.block_length(index)
         for worker_id, offset in enumerate(self.meta.worker_offsets):
             partial = self.meta.worker_lengths[worker_id]
             if offset or partial:
@@ -106,6 +152,21 @@ class TransferState:
                         resume_from=partial,
                     )
                     self.done_bytes += partial
+        owned = {task.block_index for task in self.worker_tasks.values()}
+        for index, status in enumerate(self.meta.statuses):
+            if status == STATUS_DONE:
+                self.done_bytes += self.block_length(index)
+                continue
+            if index in owned:
+                continue
+            # STATUS_WAIT_HASH is a transient state that the 60s flusher can persist if
+            # the process dies while _verify_existing_prefix() is hashing, and a
+            # STATUS_IN_PROGRESS block whose worker slot was cleared has no owner either.
+            # assign() only ever schedules STATUS_PENDING, so leaving these as they are
+            # makes every worker exit immediately and the caller report success for a
+            # file that was never written.
+            if status != STATUS_PENDING:
+                self.meta.statuses[index] = STATUS_PENDING
 
     def _verify_existing_prefix(self, existing_size: int, remote_hash: Callable[[int, int], str]) -> None:
         full_blocks, partial = divmod(existing_size, self.meta.block_size)
@@ -176,7 +237,9 @@ class TransferState:
 
     def advance(self, worker_id: int, size: int) -> None:
         with self.lock:
-            task = self.worker_tasks[worker_id]
+            task = self.worker_tasks.get(worker_id)
+            if task is None:
+                return
             task.resume_from += size
             self.meta.worker_lengths[worker_id] = task.resume_from
             self.resume_map[task.block_index] = task.resume_from
@@ -185,7 +248,9 @@ class TransferState:
 
     def complete(self, worker_id: int) -> None:
         with self.lock:
-            task = self.worker_tasks.pop(worker_id)
+            task = self.worker_tasks.pop(worker_id, None)
+            if task is None:
+                return
             self.meta.statuses[task.block_index] = STATUS_DONE
             self.meta.worker_offsets[worker_id] = 0
             self.meta.worker_lengths[worker_id] = 0
@@ -222,20 +287,21 @@ class TransferState:
             }
 
     def flush(self) -> None:
-        if self._closed:
-            return
         with self.lock:
+            if self._closed:
+                return
             self.meta.write()
 
     def close(self, remove_meta: bool = False) -> None:
-        if self._closed:
-            if remove_meta:
-                self.meta.path.unlink(missing_ok=True)
-            return
-        self.stop_flusher.set()
-        self.flush()
-        os.close(self.file_fd)
-        self._closed = True
+        with self.lock:
+            already_closed = self._closed
+            if not already_closed:
+                self._closed = True
+                self.stop_flusher.set()
+                try:
+                    self.meta.write()
+                finally:
+                    os.close(self.file_fd)
         if remove_meta:
             self.meta.path.unlink(missing_ok=True)
 

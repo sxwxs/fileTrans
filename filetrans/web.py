@@ -1,15 +1,47 @@
 from __future__ import annotations
 
+import hashlib
+import re
 import threading
 import time
 import uuid
 
 from .client import ClientConfig, client_get, client_put, remote_hash, remote_list
 from .config import append_operation_log, load_host_entries, save_host_entry
+from .protocol import MAX_WORKERS
 from .transfer import human_size
 
+OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+MAX_OPERATIONS = 200
 
-def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
+
+def saved_host_id(host: str, port: str | int) -> str:
+    """Opaque, stable handle for a saved host.
+
+    The web UI has no authentication and can be bound beyond loopback, so the saved
+    tokens must never leave the process. The click-to-fill feature sends this id back
+    instead and the token is looked up server-side.
+    """
+    return hashlib.sha256(f"{host}:{port}".encode("utf-8")).hexdigest()[:16]
+
+
+def _saved_host_entry(host_id: str) -> dict[str, str] | None:
+    for entry in load_host_entries():
+        if saved_host_id(entry["host"], entry["port"]) == host_id:
+            return entry
+    return None
+
+
+def _check_port(value: int) -> int:
+    # Parsing an integer does not make it a port; an out-of-range value would be reported
+    # as a background failure instead of the promised 400.
+    if not 1 <= value <= 65535:
+        raise ValueError(f"port must be between 1 and 65535: {value}")
+    return value
+
+
+def create_app():
+    """Build the Flask application; raises RuntimeError when flask is missing."""
     try:
         from flask import Flask, jsonify, redirect, render_template_string, request, url_for
     except ImportError as exc:
@@ -24,14 +56,43 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
             current = operations.setdefault(op_id, {})
             current.update(payload)
             current["updated_at"] = time.time()
+            while len(operations) > MAX_OPERATIONS:
+                oldest = next(iter(operations))
+                if oldest == op_id:
+                    break
+                operations.pop(oldest, None)
+
+    def operation_field(op_id: str, key: str, default=None):
+        with operations_lock:
+            return operations.get(op_id, {}).get(key, default)
 
     def start_operation(form) -> str:
         op_id = uuid.uuid4().hex
+        try:
+            port_value = _check_port(int(form["port"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid port: {exc}") from exc
+        host_value = form["host"].strip()
+        token = (form.get("token") or "").strip()
+        saved_id = (form.get("saved_host") or "").strip()
+        if saved_id:
+            # The handle selects the whole entry, not just its token: taking the endpoint
+            # from the form instead would let a forged POST pair a saved token with an
+            # attacker-controlled host and have the client authenticate there.
+            entry = _saved_host_entry(saved_id)
+            if entry is None:
+                raise ValueError("unknown saved host")
+            host_value = entry["host"]
+            port_value = _check_port(int(entry["port"]))
+            token = token or entry["token"]
+        if not token:
+            raise ValueError("token is required")
         config = ClientConfig(
-            host=form["host"].strip(),
-            port=int(form["port"]),
-            token=form["token"].strip(),
+            host=host_value,
+            port=port_value,
+            token=token,
             use_tls=not bool(form.get("not_safe")),
+            fingerprint=(form.get("fingerprint") or "").strip() or None,
         )
         mode = form["mode"]
         source = form.get("source", "").strip()
@@ -41,6 +102,13 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
         length = int(length) if length else None
         workers = int(form.get("workers") or 4)
         block_size = int(form.get("block_size") or 4 * 1024 * 1024)
+        # One thread and several per-worker lists are allocated per worker, from an
+        # unauthenticated request, so the bound has to be enforced before the operation
+        # is created rather than by the remote server.
+        if workers < 1 or workers > MAX_WORKERS:
+            raise ValueError(f"workers must be between 1 and {MAX_WORKERS}")
+        if block_size < 1:
+            raise ValueError("block size must be positive")
         update_operation(
             op_id,
             {
@@ -101,11 +169,11 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
                         "source": source,
                         "target": target,
                         "success": True,
-                        "started_at": operations[op_id]["started_at"],
+                        "started_at": operation_field(op_id, "started_at"),
                         "finished_at": time.time(),
                     }
                 )
-            except BaseException as exc:
+            except Exception as exc:
                 update_operation(op_id, {"status": "error", "finished_at": time.time(), "message": str(exc)})
                 append_operation_log(
                     {
@@ -117,7 +185,7 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
                         "target": target,
                         "success": False,
                         "error": str(exc),
-                        "started_at": operations[op_id]["started_at"],
+                        "started_at": operation_field(op_id, "started_at"),
                         "finished_at": time.time(),
                     }
                 )
@@ -128,10 +196,10 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
     @app.route("/")
     def index():
         with operations_lock:
-            ops = list(reversed(list(operations.values())))
+            ops = [dict(item) for item in reversed(list(operations.values()))]
         return render_template_string(
             TEMPLATE,
-            hosts=load_host_entries(),
+            hosts=[dict(entry, id=saved_host_id(entry["host"], entry["port"])) for entry in load_host_entries()],
             operations=ops[:20],
             human_size=human_size,
             time=time,
@@ -139,32 +207,47 @@ def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
 
     @app.post("/hosts")
     def add_host():
-        save_host_entry(
-            request.form["host"],
-            int(request.form["port"]),
-            request.form["token"],
-            request.form.get("note", ""),
-        )
+        # host and token were read outside the guard before, so a request missing either
+        # raised a KeyError and came back as a 500 instead of the intended 400.
+        try:
+            host_value = request.form["host"]
+            token_value = request.form["token"]
+            port_value = _check_port(int(request.form["port"]))
+            save_host_entry(host_value, port_value, token_value, request.form.get("note", ""))
+        except (KeyError, ValueError) as exc:
+            return f"invalid request: {exc}", 400
         return redirect(url_for("index"))
 
     @app.post("/ops")
     def create_operation():
-        op_id = start_operation(request.form)
+        try:
+            op_id = start_operation(request.form)
+        except (KeyError, ValueError) as exc:
+            return f"invalid request: {exc}", 400
         return redirect(url_for("view_operation", op_id=op_id))
 
     @app.get("/ops/<op_id>")
     def view_operation(op_id: str):
+        if not OP_ID_RE.match(op_id):
+            return "invalid operation id", 404
         return render_template_string(OP_TEMPLATE, op_id=op_id)
 
     @app.get("/api/ops/<op_id>")
     def operation_json(op_id: str):
+        if not OP_ID_RE.match(op_id):
+            return jsonify({"ok": False, "error": "invalid operation id"}), 404
         with operations_lock:
             payload = operations.get(op_id)
+            payload = dict(payload) if payload is not None else None
         if payload is None:
             return jsonify({"ok": False, "error": "operation not found"}), 404
         return jsonify({"ok": True, "operation": payload})
 
-    app.run(host=host, port=port, debug=False)
+    return app
+
+
+def run_web(host: str = "127.0.0.1", port: int = 8080) -> None:
+    create_app().run(host=host, port=port, debug=False)
 
 
 TEMPLATE = """
@@ -186,6 +269,11 @@ TEMPLATE = """
     table { width: 100%; border-collapse: collapse; }
     td, th { text-align: left; padding: 6px; border-bottom: 1px solid rgba(29,36,48,0.08); }
     a { color: var(--accent); text-decoration: none; }
+    tr.host-row { cursor: pointer; }
+    tr.host-row:focus { outline: 2px solid var(--accent); outline-offset: -2px; }
+    tr.host-row:hover { background: rgba(19,111,99,0.08); }
+    tr.host-row.selected { background: rgba(19,111,99,0.16); }
+    .hint { font-size: 0.85rem; color: rgba(29,36,48,0.65); margin: 8px 0 0; }
   </style>
 </head>
 <body>
@@ -204,9 +292,19 @@ TEMPLATE = """
         <table>
           <tr><th>Host</th><th>Port</th><th>Note</th></tr>
           {% for host in hosts %}
-          <tr><td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td></tr>
+          <tr class="host-row"
+              tabindex="0"
+              role="button"
+              aria-label="Use saved host {{ host.host }}:{{ host.port }}"
+              data-host="{{ host.host }}"
+              data-port="{{ host.port }}"
+              data-host-id="{{ host.id }}"
+              title="Click or press Enter to fill the operation form">
+            <td>{{ host.host }}</td><td>{{ host.port }}</td><td>{{ host.note }}</td>
+          </tr>
           {% endfor %}
         </table>
+        <p class="hint">Click a row (or focus it and press Enter) to use its saved host and token; the token itself is never sent to the browser.</p>
       </section>
       <section class="card">
         <h2>Operation</h2>
@@ -218,15 +316,17 @@ TEMPLATE = """
             <option value="list">list</option>
             <option value="hash">hash</option>
           </select>
-          <label>Host</label><input name="host" value="127.0.0.1" required>
-          <label>Port</label><input name="port" value="14605" required>
-          <label>Token</label><input name="token" required>
+          <label>Host</label><input id="op-host" name="host" value="127.0.0.1" required>
+          <label>Port</label><input id="op-port" name="port" value="14605" required>
+          <label>Token</label><input id="op-token" name="token" placeholder="required, or click a saved host">
+          <input type="hidden" id="op-saved-host" name="saved_host" value="">
           <label id="source-label">Remote Source Path</label><input id="source-input" name="source" placeholder="/srv/files/movie.mkv">
           <label id="target-label">Local Target Path</label><input id="target-input" name="target" placeholder="./movie.mkv">
           <label>Offset</label><input name="offset" value="0">
           <label>Length</label><input name="length">
           <label>Workers</label><input name="workers" value="4">
           <label>Block Size</label><input name="block_size" value="4194304">
+          <label>TLS Fingerprint (optional, sha256)</label><input name="fingerprint" placeholder="pinned automatically on first use">
           <label><input type="checkbox" name="not_safe" value="1" style="width:auto"> not-safe</label>
           <p id="mode-help" style="margin: 10px 0 0; font-size: 0.9rem; color: rgba(29,36,48,0.72);">For `get`, source is read from the remote server and target is written locally.</p>
           <button type="submit">Start</button>
@@ -287,6 +387,38 @@ TEMPLATE = """
 
     modeSelect.addEventListener('change', updateModeHelp);
     updateModeHelp();
+
+    const hostRows = document.querySelectorAll('tr.host-row');
+    const opHost = document.getElementById('op-host');
+    const opPort = document.getElementById('op-port');
+    const opToken = document.getElementById('op-token');
+    const opSavedHost = document.getElementById('op-saved-host');
+    opToken.addEventListener('input', () => {
+      if (opToken.value) { opSavedHost.value = ''; }
+    });
+
+    hostRows.forEach((row) => {
+      // Rows are focusable and respond to Enter/Space so the feature is reachable
+      // without a pointing device.
+      row.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          row.click();
+        }
+      });
+      row.addEventListener('click', () => {
+        hostRows.forEach((other) => other.classList.remove('selected'));
+        row.classList.add('selected');
+        opHost.value = row.dataset.host || '';
+        opPort.value = row.dataset.port || '';
+        // The token stays on the server; only this opaque handle is sent back.
+        opSavedHost.value = row.dataset.hostId || '';
+        opToken.value = '';
+        opToken.placeholder = 'using the saved token';
+        opHost.focus({ preventScroll: true });
+        opHost.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    });
   </script>
 </body>
 </html>
